@@ -42,8 +42,10 @@ HMI-T113S4/
 ├── docs/DESIGN-PATTERNS.md 每个设计模式「在哪 / 为什么 / 替代了什么」
 ├── docs/GPADC.md             K1/K2/K3 的键码来源、命名坑、动作表与绑定持久化
 ├── docs/WEB-FILE-MANAGER.md 扫码文件管理：接口表 / 安全模型 / 与 FongMi 的对应
+├── docs/UPGRADE.md          U 盘升级：包格式 / 挂载点识别 / 上板排查
 ├── etc/hmi.ini             板端配置样例
 └── tools/                  verify.py（结构自检）、gen-i18n.sh
+    └── upgrade-tests/      U 盘升级的离线用例（挂载点识别 + 热插拔状态机）
 ```
 
 > **导航项数不再靠约定维持**：每个页面在文件末尾用
@@ -70,7 +72,7 @@ HMI-T113S4/
 | 触摸友好 | 尺寸集中在 `widgets/uimetrics.h`：导航 168px、项高 42px、按钮 42/58px、字号 14–18pt。42px 仍是 ≥44px 级别的可触摸目标，板端嫌小可一处调回 |
 | root 直接访问设备节点 | `I2cService` `/dev/i2c-2`、`Rs485Service` `/dev/ttyS2`、`GpadcService` `/dev/input/eventN` |
 | 跳线帽常驻提示 | RS485 页、以太网页、首页均常驻「跳线帽：左 RS485 / 右 以太网」 |
-| 二进制不改名 | `.pro` 的 `TARGET` 保持 `HMI-T113S4`；安装 / U 盘升级时改名成 `/usr/bin/QtApplication` |
+| 二进制不改名 | `.pro` 的 `TARGET` 保持 `HMI-T113S4`；安装 / U 盘升级时改名成 `QtApplication`，板端落在 **`/QtApplication`**（首选，与 `S70launcher` 第一候选一致；`[upgrade] binTarget=usrbin` 可改到 `/usr/bin`） |
 
 ---
 
@@ -126,6 +128,43 @@ Windows 下配置文件改读程序目录的 `hmi.ini`，默认窗口化，多�
 
 配置（`/etc/hmi.ini`）：`[web] port=8080 / token= / roots=/usr,/tmp,/var,/opt,/media / autostart=true`。
 二维码验证：`python tools/qr_verify.py build/qr_selftest.exe`（63 组，全部解码还原）。
+
+### U 盘挂载点（板端）
+
+本板 rootfs 的 `/etc/mdev/mdev.conf` → `/etc/mdev/udisk_insert` 把
+`sd[a-z]([0-9])?` 挂到 **`/mnt/usb/$MDEV`**。板端最多同时插 **3 个 U 盘**，
+按接入顺序即 `/mnt/usb/sda1`、`/mnt/usb/sdb1`、`/mnt/usb/sdc1`。
+`/mnt/UDISK` 是 `S60mount_udisk` 挂的内部 SDNAND 用户分区，**不是** U 盘，已明确排除。
+
+**TF 卡不是升级源**：`/mnt/sdcard/$MDEV` 里装的是系统镜像，程序既不认
+`/dev/mmcblk*` 也不认 `/mnt/sdcard/*`，即使卡里有 `hmi-upgrade/` 也不会被当成升级包。
+
+设备名判定用前缀 `/dev/sd` 而不是枚举 `sda1/sdb1`，所以第三块（`sdc1`）自动覆盖，
+不必逐盘加路径。
+
+`UpgradeService::mediaRoots()` 只认 `/proc/mounts` 里真实存在的挂载点
+（mdev 先 `mkdir` 再 `mount`，mount 失败会留下空壳目录，只看目录会把空壳当 U 盘），
+并按「设备名是 U 盘 + 文件系统是存储卷 + 挂载点落在已知介质目录」三重收口，
+同级按 sda→sdb→sdc。这套逻辑是纯函数 `parseMountTable()`，
+有离线用例覆盖：
+
+```bash
+QMAKE=/path/to/qmake bash tools/upgrade-tests/run-tests.sh
+```
+
+### 主程序装到哪
+
+板端默认覆盖 **`/QtApplication`**（根目录），其次 `/usr/bin/QtApplication`。
+顺序不是随意定的，必须与开机脚本 `/etc/init.d/S70launcher` 一致：
+
+```sh
+for candidate in /QtApplication /usr/bin/QtApplication /usr/bin/Launcher; do
+```
+
+launcher 取第一个存在的可执行文件。本板 rootfs 里只有 `/QtApplication`
+（`/usr/bin/QtApplication` 不存在），所以只写 `/usr/bin` 会「升级成功但重启后
+还是旧程序」。当前落点在升级页「安装到：」一行可见，`--upgrade-selftest` 也打印
+`[selftest] bin ...`。要改到 `/usr/bin` 用 `[upgrade] binTarget=usrbin`。
 
 ---
 

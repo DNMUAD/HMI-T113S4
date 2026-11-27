@@ -65,3 +65,17 @@ compile_commands.json
 
 # UI 回归截图（--shot / tools/ui_probe.py 生成，随时可重跑）
 /docs/shots/
+
+# tools/upgrade-tests 的构建目录（run-tests.sh 生成）
+/tools/upgrade-tests/.build/
+
+# Python 缓存（跑 tools/*.py 时生成）
+__pycache__/
+*.pyc
+
+# 打包脚本的默认输出（make-upgrade-package.py 在仓库内执行时产生）
+/tools/hmi-upgrade/
+
+# 本地手工测试用的「假 U 盘」目录（把任一目录当 U 盘，装 hmi-upgrade/ 后用
+# [upgrade] roots 指过来即可，属于本机验证产物，不该进版本库）
+/hmi-usb/

@@ -129,10 +129,27 @@ void UpgradePage::refreshView()
     const UpgradeService::State state = svc->state();
 
     // ---- 介质 / 版本 / 包内容，合成一个框，避免信息块太多把按钮挤出可视区 ----
+    //
+    // 「插了盘」和「盘里有包」是两件事：
+    //   旧实现只用 mediaPath()（它只在找到清单时才赋值）判断介质，
+    //   于是「U 盘插着但没放 hmi-upgrade/」也显示「未检测到 U 盘」，
+    //   现场排查时会被误当成挂载点读错了。这里分开显示。
+    //
+    // 没有包时不单独占一行：介质那行已经说了「未找到升级包」，
+    // 800x480 一屏放不下多少行，重复文案只会把按钮挤到滚动区外。
     QStringList lines;
-    lines << tr("介质：%1").arg(svc->mediaPath().isEmpty() ? tr("未检测到 U 盘")
-                                                          : svc->mediaPath());
+    const QStringList media = svc->detectedMedia();
+    if (media.isEmpty()) {
+        lines << tr("介质：未检测到 U 盘");
+    } else if (svc->mediaPath().isEmpty()) {
+        lines << tr("介质：%1（未找到升级包）").arg(media.join(QStringLiteral("、")));
+    } else {
+        lines << tr("介质：%1").arg(svc->mediaPath());
+    }
     lines << tr("当前版本：%1").arg(svc->currentVersion());
+    // 装到哪一行：本板必须落到 /QtApplication（S70launcher 的第一候选），
+    // 写 /usr/bin 会被忽略，升级「显示成功却不生效」。这行让现场一眼看出落点。
+    lines << tr("安装到：%1").arg(UpgradeService::binInstallPath());
     if (svc->needsRestart())
         lines << tr("待生效：v%1（重启后生效）").arg(svc->pendingVersion());
 
@@ -146,15 +163,12 @@ void UpgradePage::refreshView()
         for (const UpgradeService::FileEntry &f : pkg.files)
             items << QStringLiteral("%1 %2").arg(targetName(f.target), humanSize(f.size));
         lines << tr("内容：%1").arg(items.join(QStringLiteral(" · ")));
-    } else {
-        lines << tr("升级包：%1").arg(svc->message());
     }
+
     m_info->setText(lines.join(QLatin1Char('\n')));
 
     // ---- 按钮可用性 ----
-    const bool busy = (state == UpgradeService::Verifying
-                       || state == UpgradeService::Installing
-                       || state == UpgradeService::RollingBack);
+    const bool busy = svc->isBusy();
     m_verifyBtn->setEnabled(svc->hasPackage() && !busy
                             && state != UpgradeService::Verified);
     m_installBtn->setEnabled(state == UpgradeService::Verified);

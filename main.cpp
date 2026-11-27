@@ -108,6 +108,11 @@ int runUpgradeSelfTest()
 {
     UpgradeService *svc = UpgradeService::instance();
 
+    // 先打印「探测到什么介质」再打印「有没有包」：
+    // 现场最常见的失败是「盘插着但没放包」，两者混在一起会误判成挂载点错误。
+    qInfo("[selftest] media   %s", qPrintable(UpgradeService::mediaRoots().join(QStringLiteral(", "))));
+    // 落点也打出来：写错位置时升级会「成功但重启后没变」，光看状态看不出来。
+    qInfo("[selftest] bin     %s", qPrintable(UpgradeService::binInstallPath()));
     svc->scan();
     qInfo("[selftest] scan    state=%d media=%s pkg=%d",
           int(svc->state()), qPrintable(svc->mediaPath()), int(svc->hasPackage()));
@@ -135,6 +140,12 @@ int runUpgradeSelfTest()
         return 5;
 
     svc->rollback();
+    // 回滚是异步逐文件的（文件 IO 在 worker 线程），必须等它真的结束再读
+    // message()：以前这里是同步循环，调用返回即完成；现在若立刻读，
+    // 拿到的是 RollingBack 的「正在回滚…」，自检会误报成没做完。
+    waitUpgradeState(svc, [](UpgradeService::State s) {
+        return s == UpgradeService::RolledBack;
+    }, 30000);
     qInfo("[selftest] rollback %s", qPrintable(svc->message()));
     return 0;
 }
@@ -254,7 +265,7 @@ int main(int argc, char *argv[])
     // 字号统一改用像素（见 UiMetrics），不再受 DPI 影响。
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("HMI-T113S4"));
-    app.setApplicationVersion(QStringLiteral("1.0.0-M1"));
+    app.setApplicationVersion(QStringLiteral("1.5.1-M1"));
     app.setOrganizationName(QStringLiteral("DNMUAD"));
 
     qInstallMessageHandler(hmiMessageHandler);

@@ -15,7 +15,8 @@ HEADERS += \
     $$PWD/mediaservice.h \
     $$PWD/fileservice.h \
     $$PWD/webshareservice.h \
-    $$PWD/upgradeservice.h
+    $$PWD/upgradeservice.h \
+    $$PWD/upgradeworker.h
 
 SOURCES += \
     $$PWD/processrunner.cpp \
@@ -32,7 +33,8 @@ SOURCES += \
     $$PWD/mediaservice.cpp \
     $$PWD/fileservice.cpp \
     $$PWD/webshareservice.cpp \
-    $$PWD/upgradeservice.cpp
+    $$PWD/upgradeservice.cpp \
+    $$PWD/upgradeworker.cpp
 
 # 板端专用：只交叉编译时编入。x86 桌面 Kit 的 sysroot 里没有
 # <bt_manager.h> 和 libbtmg.so，无条件编会直接编译不过。

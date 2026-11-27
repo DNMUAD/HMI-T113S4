@@ -8,6 +8,34 @@
 
 namespace {
 
+// 从 QSettings 读一个「逗号分隔的路径列表」。
+//
+// 为什么不能直接 value().toString()：QSettings 的 INI 后端把逗号当作**列表分隔符**。
+// 写 `roots=/mnt/usb/sda1,/mnt/usb/sdb1` 时，QSettings 存成 QStringList，
+// 这时 toString() 返回**空字符串**（不是整串），于是多写几个路径反而全部读不到，
+// 而且不报任何错——现场表现为「ini 里配了挂载点，程序当没配」。
+// QVariant 是单值字符串时 toStringList() 会返回只含一项的列表，两种情形都能覆盖。
+QStringList readPathList(const QSettings &settings, const QString &key)
+{
+    if (!settings.contains(key))
+        return QStringList();
+
+    QStringList out;
+    const QVariant v = settings.value(key);
+    const QStringList parts = v.toStringList();
+    for (const QString &part : parts) {
+        // 单个值里也可能再带逗号（用户手写不当），这里再切一层，
+        // 保证「配了几项就认几项」这条语义与文档一致。
+        const QStringList sub = part.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        for (const QString &s : sub) {
+            const QString t = s.trimmed();
+            if (!t.isEmpty() && !out.contains(t))
+                out << t;
+        }
+    }
+    return out;
+}
+
 // 板端是 7 寸屏，默认全屏；Linux 桌面调试默认窗口化，要全屏在 ini 里写 ui/fullScreen=true
 bool defaultFullScreen()
 {
@@ -81,8 +109,17 @@ void AppSettings::load(const QString &path)
 
     m_values.clear();
     const QStringList allKeys = settings.allKeys();
-    for (int i = 0; i < allKeys.size(); ++i)
-        m_values.insert(allKeys.at(i), settings.value(allKeys.at(i)).toString());
+    for (int i = 0; i < allKeys.size(); ++i) {
+        // 含逗号的值在 QSettings 里是 QStringList，toString() 会给空串。
+        // 这类键统一按列表读回再拼成逗号串，保证 AppSettings::value() 的
+        // 语义仍是「ini 里写了什么就返回什么」。
+        const QVariant v = settings.value(allKeys.at(i));
+        if (v.type() == QVariant::StringList) {
+            m_values.insert(allKeys.at(i), v.toStringList().join(QLatin1Char(',')));
+        } else {
+            m_values.insert(allKeys.at(i), v.toString());
+        }
+    }
 
     // 只有 ini 里确实写了才覆盖，避免「文件不存在」时把平台默认值冲掉
     // ui/fontSize 历史上按 pt 填，现在按 px 解释；范围放宽到 12–32px
@@ -106,9 +143,9 @@ void AppSettings::load(const QString &path)
     }
 
     m_mediaRoots = defaultMediaRoots();
-    const QString roots = settings.value(QStringLiteral("media/roots")).toString();
-    if (!roots.trimmed().isEmpty())
-        m_mediaRoots = roots.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    const QStringList mediaRoots = readPathList(settings, QStringLiteral("media/roots"));
+    if (!mediaRoots.isEmpty())
+        m_mediaRoots = mediaRoots;
 
     emit reloaded();
 }

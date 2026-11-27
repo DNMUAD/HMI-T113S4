@@ -169,7 +169,10 @@ def main():
     declared = {os.path.basename(p) for p in sections['HEADERS']}
     all_headers = []
     for dirpath, dirnames, filenames in os.walk(ROOT):
-        dirnames[:] = [d for d in dirnames if d not in ('.git', 'build')]
+        # 跳过构建产物目录：tools/upgrade-tests/.build 里有 moc_predefs.h 之类的
+        # qmake 生成文件，它们没有 include guard，被扫到就会误报。
+        dirnames[:] = [d for d in dirnames
+                       if d not in ('.git', 'build', '.build', 'node_modules')]
         for fn in filenames:
             if fn.endswith('.h'):
                 all_headers.append(os.path.join(dirpath, fn))
@@ -376,7 +379,8 @@ def main():
 
     all_cpp = []
     for dirpath, dirnames, filenames in os.walk(ROOT):
-        dirnames[:] = [d for d in dirnames if d not in ('.git', 'build')]
+        dirnames[:] = [d for d in dirnames
+                       if d not in ('.git', 'build', '.build', 'node_modules')]
         for fn in filenames:
             if fn.endswith('.cpp'):
                 all_cpp.append(os.path.join(dirpath, fn))
