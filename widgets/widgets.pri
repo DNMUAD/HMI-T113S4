@@ -6,11 +6,15 @@ HEADERS += \
     $$PWD/cardbutton.h \
     $$PWD/statusdot.h \
     $$PWD/qrcodewidget.h \
-    $$PWD/softkeyboard.h
+    $$PWD/softkeyboard.h \
+    $$PWD/navicons.h \
+    $$PWD/navitemdelegate.h
 
 SOURCES += \
     $$PWD/logpanel.cpp \
     $$PWD/cardbutton.cpp \
     $$PWD/statusdot.cpp \
     $$PWD/qrcodewidget.cpp \
-    $$PWD/softkeyboard.cpp
+    $$PWD/softkeyboard.cpp \
+    $$PWD/navicons.cpp \
+    $$PWD/navitemdelegate.cpp

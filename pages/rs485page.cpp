@@ -2,11 +2,14 @@
 #include "pagefactory.h"
 #include "rs485service.h"
 #include "statusbus.h"
+#include "uimetrics.h"
 
 #include <QComboBox>
 #include <QGridLayout>
+#include <QHBoxLayout>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QWidget>
 
 Rs485Page::Rs485Page(QWidget *parent)
     : BasePage(tr("RS485"), parent)
@@ -22,15 +25,23 @@ void Rs485Page::buildContent()
     setHint(tr("跳线帽：左 RS485 / 右 以太网。半双工方向由驱动 sunxi,uart-485oe 管，应用层无需切换。"
                " 板端请先 ls /dev/ttyS* + dmesg | grep ttyS 核对端口（文档写的 /dev/ttyRS485 本 SDK 未验证）。"));
 
-    m_port = new QComboBox(this);
+    // 端口 + 波特率同一行：两者成对使用，并排比上下叠更省一行的纵向空间，
+    // 800x480 上正好把「发送」按钮和接收区都留在首屏。
+    QWidget *settingRow = new QWidget(this);
+    QHBoxLayout *settingRowLayout = new QHBoxLayout(settingRow);
+    settingRowLayout->setContentsMargins(0, 0, 0, 0);
+    settingRowLayout->setSpacing(UiMetrics::PageSpacing);
+
+    m_port = new QComboBox(settingRow);
     m_port->setEditable(true);
     m_port->addItems(Rs485Service::availablePorts());
-    addWidget(m_port);
+    settingRowLayout->addWidget(m_port, 2);
 
-    m_baud = new QComboBox(this);
+    m_baud = new QComboBox(settingRow);
     m_baud->addItems(Rs485Service::baudRates());
     m_baud->setCurrentText(QStringLiteral("115200"));
-    addWidget(m_baud);
+    settingRowLayout->addWidget(m_baud, 1);
+    addWidget(settingRow);
 
     QGridLayout *grid = addGrid();
     grid->addWidget(newButton(tr("打开串口"), [this]() {
@@ -38,17 +49,27 @@ void Rs485Page::buildContent()
     }, tr("8N1，无流控"), true), 0, 0);
     grid->addWidget(newButton(tr("关闭串口"), []() { Rs485Service::instance()->close(); }, tr("释放 /dev/ttyS2")), 0, 1);
 
-    m_sendText = new QLineEdit(this);
+    // 发送框 + 发送按钮同一行：输入完就近点发送，也省下一行高度。
+    QWidget *sendRow = new QWidget(this);
+    QHBoxLayout *sendRowLayout = new QHBoxLayout(sendRow);
+    sendRowLayout->setContentsMargins(0, 0, 0, 0);
+    sendRowLayout->setSpacing(UiMetrics::PageSpacing);
+
+    m_sendText = new QLineEdit(sendRow);
     m_sendText->setPlaceholderText(tr("发送内容（与 USB-485 对端互测，或 TX/RX 短接回环）"));
-    addWidget(m_sendText);
-    addButton(tr("发送"), [this]() {
+    sendRowLayout->addWidget(m_sendText, 1);
+
+    CardButton *send = newButton(tr("发送"), [this]() {
         Rs485Service::instance()->send(m_sendText->text().toUtf8());
-    }, tr("写入串口"), false);
+    }, QString());
+    send->setMaximumWidth(110);
+    sendRowLayout->addWidget(send);
+    addWidget(sendRow);
 
     m_rxView = new QPlainTextEdit(this);
     m_rxView->setReadOnly(true);
     m_rxView->setMaximumBlockCount(200);
-    m_rxView->setMinimumHeight(100);
+    m_rxView->setMinimumHeight(72);
     m_rxView->setPlaceholderText(tr("接收区"));
     addWidget(m_rxView);
 

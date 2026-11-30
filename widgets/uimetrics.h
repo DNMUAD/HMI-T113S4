@@ -11,20 +11,41 @@ namespace UiMetrics {
 
 // ---- 左导航 ----
 const int NavWidth        = 168;
-const int NavListWidth    = 152;
-const int NavCollapsedWidth = 80;   // 收起后的窄条：只留 ☰ 与首字导航
-const int NavItemHeight  = 44;   // ≥44px，仍是可触摸的最小目标
+const int NavListWidth    = 152;  // 展开态列表控件宽度（面板 168 - 左右边距 16）
+const int NavCollapsedWidth = 56; // 收起后的窄条：只留 ☰ 与图标（18px 居中）
+const int NavItemHeight  = 44;    // ≥44px，仍是可触摸的最小目标
 const int NavItemGap     = 2;
 
+// 导航列表自带一条窄滚动条（11 项在 480 高屏上放不下）。
+// 它占掉列表可视宽度，算项宽时必须扣掉，否则收起态图标会被挤偏、
+// 展开态高亮底色会滑到滚动条底下。
+const int NavScrollBarWidth = 6;
+// 收起态左右边距故意不对称：右侧不留边，滚动条 6px 直接贴面板右缘，
+// 于是 48 宽的列表里项区剩 42，图标中心落在 8 + 21 = 29（≈ 面板中线 28）。
+const int NavCollapsedMargin    = 8;
+const int NavCollapsedMarginR   = 0;
+const int NavCollapsedListWidth = NavCollapsedWidth - NavCollapsedMargin - NavCollapsedMarginR;
+
+// 导航图标：24×24 设计网格缩到 18px 绘制（见 widgets/navicons.h）。
+// 图标画在项内左侧，文案跟在其后；收起态只画图标并整行居中，
+// 因此图标 + 间距必须容得下 NavListWidth - 左右内边距（152 - 20 = 132）。
+// 收起态 56px 面板 = 左右边距 8 + 图标 18 + 右侧余量 30，放得下。
+const int NavIconSize    = 18;
+const int NavIconGap     = 8;    // 图标与文案的间距
+const int NavTextInset   = 10;   // 项内左内边距（展开态图标起点）
+
 // ---- 页面内容 ----
+// 800x480 下每一页都必须「标题 + 提示 + 状态 + 内容」一屏放得下：
+// 放不下时滚动区会把最下面一排按钮切掉一半（GPADC / U 盘升级实测各差 20~25px）。
+// 这几项是为此收紧的，别再单独调大某一项。
 const int PageMarginH    = 14;
-const int PageMarginTop  = 10;
-const int PageMarginBot  = 8;
-const int PageSpacing    = 7;
+const int PageMarginTop  = 8;
+const int PageMarginBot  = 6;
+const int PageSpacing    = 6;
 
 // ---- 控件 ----
 const int ButtonHeight        = 42;   // 单行按钮 / 输入框
-const int ButtonHeightTwoLine = 58;   // 标题 + 说明两行
+const int ButtonHeightTwoLine = 54;   // 标题 + 说明两行（仍 ≥44px 可触摸下限）
 const int ButtonMinWidth      = 120;
 const int StatusHeight        = 24;   // 页面状态行最小高度
 
@@ -55,10 +76,13 @@ const int SoftKeyColumns  = 10;          // 字符行固定 10 列，所有布�
 const int SoftKeyboardHeight = SoftKeyHeight * 4 + SoftKeySpacing * 3 + SoftKeyMargin * 2;
 
 // ---- 日志 / 状态栏 ----
-const int LogHeight       = 114;
-const int LogHeightCompact = 84;  // 480 高的屏幕上日志让位给功能区
-const int LogButtonHeight = 28;   // 日志条上的「清空」按钮，非高频操作，可以小
-const int StatusBarHeight = 30;
+// 800x480 一屏要同时放下功能区和日志。114 高时页面底部按钮会被切掉，
+// 80 又看不到几行命令输出——桌面 104 / 480 高屏 80，两者差的就是
+// 那一排被裁掉的按钮（applyCompactMetrics 按窗口高度切换）。
+const int LogHeight       = 104;
+const int LogHeightCompact = 80;  // 480 高的屏幕上日志让位给功能区
+const int LogButtonHeight = 26;   // 日志条上的「清空」按钮，非高频操作，可以小
+const int StatusBarHeight = 28;
 
 // ---- 窗口 ----
 const int MinWindowWidth  = 800;  // 板端显示屏实际分辨率的下限

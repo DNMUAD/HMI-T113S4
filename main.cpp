@@ -18,6 +18,7 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QLocale>
+#include <QPalette>
 #include <QTranslator>
 #include <QTimer>
 
@@ -69,6 +70,13 @@ void installTranslators(QApplication &app)
 
 void applyStyleSheet(QApplication &app)
 {
+    // 输入框占位符（"SSID" / "密码 ≥8 位"）走调色板而不是 QSS：
+    // Qt5 的 QSS 没有 placeholder 颜色属性，只能在调色板里给。
+    // 不设的话默认值在浅色底上偏灰，17px 字号下几乎读不出「这是提示不是输入」。
+    QPalette pal = app.palette();
+    pal.setColor(QPalette::PlaceholderText, QColor(QStringLiteral("#96A2B2")));
+    app.setPalette(pal);
+
     QFile f(QStringLiteral(":/qss/style.qss"));
     if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
         qWarning("style.qss not found in resources");
@@ -265,7 +273,7 @@ int main(int argc, char *argv[])
     // 字号统一改用像素（见 UiMetrics），不再受 DPI 影响。
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("HMI-T113S4"));
-    app.setApplicationVersion(QStringLiteral("1.5.1-M1"));
+    app.setApplicationVersion(QStringLiteral("1.6.0"));
     app.setOrganizationName(QStringLiteral("DNMUAD"));
 
     qInstallMessageHandler(hmiMessageHandler);
@@ -345,6 +353,13 @@ int main(int argc, char *argv[])
         w.showFullScreen();
     else
         w.show();
+
+    // 导航形态回归：收起态只剩图标，是这次改版最需要截图核对的状态。
+    // 不提供开关的话，1024x600 下窗口宽度够，自动展开，截不到收起态。
+    if (args.contains(QStringLiteral("--nav-collapsed")))
+        w.forceNavCollapsed(true);
+    else if (args.contains(QStringLiteral("--nav-expanded")))
+        w.forceNavCollapsed(false);
 
     // 升级链路自检：不依赖界面，跑完 扫描→校验→安装→回滚 即退出
     if (args.contains(QStringLiteral("--upgrade-selftest")))

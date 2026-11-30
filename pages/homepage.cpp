@@ -32,16 +32,20 @@ void HomePage::buildContent()
 {
     setHint(tr("跳线帽：左 RS485 / 右 以太网。应用以 root 运行（init.d 拉起）。"));
 
-    QLabel *intro = new QLabel(tr("HMI-T113S4 · 全志 T113-S4 板载人机界面\n"
-                                  "左侧 9 项功能导航，所有命令输出与外部程序 stderr 统一汇入底部日志。"), this);
-    intro->setWordWrap(true);
-    intro->setObjectName(QStringLiteral("pageIntro"));
-    addWidget(intro);
-
+    // 原来这里还有一行「HMI-T113S4 · 全志 T113-S4 板载人机界面 / 左侧 9 项功能导航…」。
+    // 它与上方提示条、下方系统信息重复，还写着已经过期的「9 项」，
+    // 800x480 上正是它把第二排按钮挤出了可视区，故删掉。
+    // 系统信息框：3 行、最高 74px。
+    // 原来 4 行（每行一条）加最小高 96，加上两排 54px 按钮就超出了
+    // 800x480 下内容区约 237px 的可用高度，第二排按钮被滚动区切掉一半。
+    // 现在把「版本 + 温度」并到一行、去掉 /proc 里的冗余列，行数降到 3。
+    // 同时限死最大高度：QLabel 的纵向策略是 Preferred，不给上限时
+    // 布局会把多余高度摊给它，又把下面的按钮顶出去。
     m_info = new QLabel(this);
     m_info->setObjectName(QStringLiteral("sysInfo"));
     m_info->setWordWrap(true);
-    m_info->setMinimumHeight(96);
+    m_info->setMinimumHeight(64);
+    m_info->setMaximumHeight(74);
     addWidget(m_info);
 
     QGridLayout *grid = addGrid();
@@ -117,11 +121,20 @@ void HomePage::refreshInfo()
     const QString temp = tempRaw.isEmpty() ? tr("不可用")
                                            : QString::number(tempRaw.toDouble() / 1000.0, 'f', 1) + QStringLiteral(" °C");
 
-    m_info->setText(tr("版本 %1\n内存 %2\n负载 %3\n温度 %4")
+    // 三行：版本+温度 / 内存 / 负载。
+    // /proc/meminfo 第一行是 "MemTotal:  8132480 kB"，/proc/loadavg 是
+    // "0.10 0.12 0.12 1/370 810203"，原样贴出来会超出 800 宽一行
+    // （负载那行尤其长），既难看又会被截断。这里只取前三个负载值。
+    QString loadShort = load;
+    const QStringList loadParts = load.split(QLatin1Char(' '), QString::SkipEmptyParts);
+    if (loadParts.size() >= 3)
+        loadShort = loadParts.mid(0, 3).join(QLatin1Char(' '));
+
+    m_info->setText(tr("版本 %1 · 温度 %2\n%3\n负载 %4")
                     .arg(QCoreApplication::applicationVersion())
-                    .arg(mem.isEmpty() ? tr("（桌面环境）") : mem)
-                    .arg(load.isEmpty() ? tr("（桌面环境）") : load)
-                    .arg(temp));
+                    .arg(temp)
+                    .arg(mem.isEmpty() ? tr("内存 （桌面环境）") : mem)
+                    .arg(loadShort.isEmpty() ? tr("（桌面环境）") : loadShort));
 }
 
 HMI_REGISTER_PAGE("home", 0, nullptr, HomePage)

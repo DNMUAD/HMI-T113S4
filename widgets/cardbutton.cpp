@@ -1,4 +1,5 @@
 #include "cardbutton.h"
+#include "navicons.h"
 #include "uimetrics.h"
 
 #include <QFontMetrics>
@@ -8,6 +9,7 @@
 CardButton::CardButton(const QString &text, const QString &description, QWidget *parent)
     : QPushButton(text, parent)
     , m_description(description)
+    , m_iconKey()
     , m_accent(false)
     , m_navMode(false)
     , m_highlighted(false)
@@ -55,6 +57,14 @@ void CardButton::setHighlighted(bool highlighted)
     update();
 }
 
+void CardButton::setIconKey(const QString &key)
+{
+    if (m_iconKey == key)
+        return;
+    m_iconKey = key;
+    update();
+}
+
 QSize CardButton::sizeHint() const
 {
     return QSize(200, m_description.isEmpty() ? UiMetrics::ButtonHeight
@@ -76,38 +86,55 @@ void CardButton::paintEvent(QPaintEvent *)
     // 高亮 = 主操作按钮 或 导航栏里的当前项；两者不能同时为真，
     // 避免用户看到两个蓝色控件而误以为焦点重复。
     const bool highlight = m_accent || m_highlighted;
+    const bool disabled = !isEnabled();
 
+    // 配色与 resources/qss/style.qss 的令牌一致：
+    //   强调 #3B82F6 / #2563EB，白卡 #FFFFFF / 边 #DDE3EC，主字 #2C3A4B
+    //   导航底 #2C3A4B（与 #navPanel 同色，未选中时融进侧栏）
     QColor bg, border, titleColor;
-    if (highlight) {
-        bg = QColor(QStringLiteral("#4187F0"));
-        border = QColor(QStringLiteral("#2F6FD0"));
+    if (disabled) {
+        // 禁用态必须同时降文字色，只把底调灰的话，白字压在浅灰上会看不清
+        // （U 盘升级页的「立即升级」未校验时就是这样一片白）。
+        bg = QColor(QStringLiteral("#F2F4F8"));
+        border = QColor(QStringLiteral("#E4E9F0"));
+        titleColor = m_navMode ? QColor(QStringLiteral("#6C7A8C"))
+                               : QColor(QStringLiteral("#A7B1C0"));
+    } else if (highlight) {
+        bg = QColor(QStringLiteral("#3B82F6"));
+        border = QColor(QStringLiteral("#2563EB"));
         titleColor = QColor(QStringLiteral("#FFFFFF"));
     } else if (m_navMode) {
         // 未选中的导航项与导航栏底色一致，只有选中才浮出来
-        bg = QColor(QStringLiteral("#2F3A4A"));
-        border = QColor(QStringLiteral("#2F3A4A"));
-        titleColor = QColor(QStringLiteral("#DCE6F5"));
+        bg = QColor(QStringLiteral("#2C3A4B"));
+        border = QColor(QStringLiteral("#2C3A4B"));
+        titleColor = QColor(QStringLiteral("#A9B7C6"));
     } else {
         bg = QColor(QStringLiteral("#FFFFFF"));
-        border = QColor(QStringLiteral("#C8D5EA"));
-        titleColor = QColor(QStringLiteral("#2F3A4A"));
+        border = QColor(QStringLiteral("#DDE3EC"));
+        titleColor = QColor(QStringLiteral("#2C3A4B"));
     }
 
-    if (isDown())
-        bg = highlight ? QColor(QStringLiteral("#2559A8"))
-                       : (m_navMode ? QColor(QStringLiteral("#46566D"))
-                                    : QColor(QStringLiteral("#DCE8FA")));
-    else if (!isEnabled())
-        bg = QColor(QStringLiteral("#F0F0F0"));
-    else if (underMouse() && !highlight)
-        bg = m_navMode ? QColor(QStringLiteral("#46566D")) : QColor(QStringLiteral("#EEF4FF"));
+    if (!disabled) {
+        if (isDown())
+            bg = highlight ? QColor(QStringLiteral("#2563EB"))
+                           : (m_navMode ? QColor(QStringLiteral("#36455A"))
+                                        : QColor(QStringLiteral("#DCE8FA")));
+        else if (underMouse())
+            bg = highlight ? QColor(QStringLiteral("#3274E8"))
+                           : (m_navMode ? QColor(QStringLiteral("#36455A"))
+                                        : QColor(QStringLiteral("#F4F8FF")));
+    }
 
     const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
     p.setPen(QPen(border, 1));
     p.setBrush(bg);
-    p.drawRoundedRect(box, 6, 6);
+    // 导航模式用与 #navList::item 相同的 7px 圆角，两处选中块外观一致
+    const qreal radius = m_navMode ? 7 : 6;
+    p.drawRoundedRect(box, radius, radius);
 
-    const int padX = 14;
+    // 导航项的左内边距跟列表项对齐（QSS 的 #navList::item 是 10px），
+    // 图标才能和列表项里的图标落在同一条竖线上。
+    const int padX = m_navMode ? UiMetrics::NavTextInset : 14;
     const QRect area = rect().adjusted(padX, 3, -padX, -3);
     if (area.width() <= 0 || area.height() <= 0)
         return;
@@ -120,8 +147,36 @@ void CardButton::paintEvent(QPaintEvent *)
     if (m_description.isEmpty()) {
         p.setFont(titleFont);
         p.setPen(titleColor);
-        p.drawText(area, Qt::AlignVCenter | Qt::AlignLeft,
-                   tm.elidedText(text(), Qt::ElideRight, area.width()));
+
+        int textLeft = area.left();
+        int textWidth = area.width();
+
+        const bool hasIcon = m_navMode && !m_iconKey.isEmpty() && NavIcons::hasIcon(m_iconKey);
+        if (hasIcon) {
+            const int iconSize = UiMetrics::NavIconSize;
+            // 图标与文字同色（设计稿 currentColor 语义），选中/未选中都跟着文字走
+            const QColor iconColor = titleColor;
+            const QPixmap pm = NavIcons::pixmap(m_iconKey, iconSize, iconColor, devicePixelRatioF());
+
+            // 收起态（文案为空）只留图标并整行居中：不加宽导航栏，
+            // 也不靠文字占位，收起后这一列就是纯图标列。
+            if (text().isEmpty()) {
+                p.drawPixmap(QRect(area.center().x() - iconSize / 2,
+                                   area.center().y() - iconSize / 2, iconSize, iconSize), pm);
+                return;
+            }
+
+            p.drawPixmap(QRect(area.left(), area.center().y() - iconSize / 2,
+                               iconSize, iconSize), pm);
+            textLeft = area.left() + iconSize + UiMetrics::NavIconGap;
+            textWidth = area.right() - textLeft + 1;
+        }
+
+        if (textWidth <= 0)
+            return;
+        p.drawText(QRect(textLeft, area.top(), textWidth, area.height()),
+                   Qt::AlignVCenter | Qt::AlignLeft,
+                   tm.elidedText(text(), Qt::ElideRight, textWidth));
         return;
     }
 
@@ -141,12 +196,14 @@ void CardButton::paintEvent(QPaintEvent *)
                tm.elidedText(text(), Qt::ElideRight, area.width()));
 
     p.setFont(descFont);
-    if (highlight)
+    if (disabled)
+        p.setPen(QColor(QStringLiteral("#BFC7D4")));
+    else if (highlight)
         p.setPen(QColor(QStringLiteral("#DCE8FF")));
     else if (m_navMode)
-        p.setPen(QColor(QStringLiteral("#9FB0C6")));
+        p.setPen(QColor(QStringLiteral("#8E9DAF")));
     else
-        p.setPen(QColor(QStringLiteral("#6B778C")));
+        p.setPen(QColor(QStringLiteral("#5A6B7F")));
     p.drawText(QRect(area.left(), top + tm.height() + gap, area.width(), dm.height()),
                Qt::AlignLeft | Qt::AlignVCenter,
                dm.elidedText(m_description, Qt::ElideRight, area.width()));

@@ -34,13 +34,23 @@ void GpadcPage::buildContent()
     // （WiFi 页早期踩过同一个坑）。
     setHint(tr("键码 115(0x73)/119(0x77)/373(0x175)；下拉框已内置「上一页/下一页」等示例。"));
 
-    m_device = new QLabel(tr("设备：未查找"), this);
-    m_device->setObjectName(QStringLiteral("pageStatus"));
-    addWidget(m_device);
+    // 设备状态与「最近按键」并排一行：
+    // 两者都是短文本（"设备：/dev/input/event2（监听中）" / "最近按键：K1 按下"），
+    // 各占一行会多吃 30px，800 宽且导航展开时正好把最下面那排按钮顶出可视区。
+    QWidget *statusRow = new QWidget(this);
+    QHBoxLayout *statusRowLayout = new QHBoxLayout(statusRow);
+    statusRowLayout->setContentsMargins(0, 0, 0, 0);
+    statusRowLayout->setSpacing(UiMetrics::PageSpacing);
 
-    m_last = new QLabel(tr("最近按键：-"), this);
+    m_device = new QLabel(tr("设备：未查找"), statusRow);
+    m_device->setObjectName(QStringLiteral("pageStatus"));
+    statusRowLayout->addWidget(m_device, 1);
+
+    m_last = new QLabel(tr("最近按键：-"), statusRow);
     m_last->setObjectName(QStringLiteral("pageStatus"));
-    addWidget(m_last);
+    m_last->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    statusRowLayout->addWidget(m_last, 0);
+    addWidget(statusRow);
 
     // ---- 三个键各一行：说明 + 按下次数 + 动作下拉框 ----
     //
@@ -138,9 +148,10 @@ void GpadcPage::buildContent()
     GpadcService *svc = GpadcService::instance();
 
     connect(svc, &GpadcService::keyPressed, this, [this, svc](const QString &name, int code) {
-        m_last->setText(tr("最近按键：%1 按下（%2）· 动作「%3」")
-                        .arg(name, GpadcService::codeText(code),
-                             svc->actionName(svc->binding(code))));
+        // 这行与设备状态并排，宽度有限：只留「哪个键 + 触发哪个动作」，
+        // 键码已经在上面三行的行首写着了，重复一遍会把动作名挤掉。
+        m_last->setText(tr("最近按键：%1 · %2")
+                        .arg(name, svc->actionName(svc->binding(code))));
         refreshCounters();
     });
     connect(svc, &GpadcService::keyReleased, this, [this](const QString &name, int) {
@@ -201,22 +212,26 @@ void GpadcPage::refreshDevice()
         m_device->setText(svc->isRunning()
                           ? tr("设备：%1（监听中）").arg(node)
                           : tr("设备：%1（点「开始监听」启用）").arg(node));
+        m_device->setToolTip(QString());
         return;
     }
 
     // 没找到时把实际看到的 input 设备列出来：板端排查最常见的情况就是
     // 「内核没开 GPADC」或「board.dts 里 &gpadc status 不是 okay」。
+    //
+    // 这段文案和设备行是同一行（和「最近按键」并排），太长会把右侧信息挤没，
+    // 所以界面只给一句结论，完整说明与设备清单放 tooltip。
     const QStringList devices = svc->describeDevices();
     if (devices.isEmpty()) {
         // 空列表有两种成因，措辞要能同时覆盖，不能让用户以为一定是权限问题：
         //   · /proc/bus/input/devices 打不开（日志里会有一条 FAIL）；
         //   · 打得开但里面没有任何输入设备（桌面 Kit 的 /proc 常是这样）。
-        m_device->setText(tr("设备：未找到 gpadc；/proc/bus/input/devices 中没有任何输入设备"
-                             "（详见下方日志）"));
+        m_device->setText(tr("设备：未找到 gpadc"));
+        m_device->setToolTip(tr("/proc/bus/input/devices 中没有任何输入设备，详见下方日志"));
         return;
     }
-    m_device->setText(tr("设备：未找到 gpadc。当前输入设备：%1")
-                      .arg(devices.join(QStringLiteral("；"))));
+    m_device->setText(tr("设备：未找到 gpadc"));
+    m_device->setToolTip(tr("当前输入设备：%1").arg(devices.join(QStringLiteral("；"))));
 }
 
 void GpadcPage::refreshCounters()

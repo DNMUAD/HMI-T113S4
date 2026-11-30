@@ -90,7 +90,7 @@ void LogPanel::appendLine(const QString &message, int level)
     case Ok:    color = QColor(QStringLiteral("#1E8E3E")); break;
     case Warn:  color = QColor(QStringLiteral("#B06000")); break;
     case Error: color = QColor(QStringLiteral("#C62828")); break;
-    case Debug: color = QColor(QStringLiteral("#6B778C")); break;
+    case Debug: color = QColor(QStringLiteral("#7C8899")); break;
     default: break;
     }
 

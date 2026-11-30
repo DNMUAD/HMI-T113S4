@@ -5,66 +5,78 @@
    板端 7 寸屏（约 130-190dpi）上 14pt 会变成 37px，直接撑破固定 px 的控件。
    尺寸与 widgets/uimetrics.h 一一对应，改一处记得同步另一边：
      NavItemHeight 44 / ButtonHeight 42 / LogHeight 114(紧凑 84) / StatusBarHeight 30
-     TitlePixelSize 22 / TextPixelSize 17 / HintPixelSize 15 / StatusPixelSize 16 / LogPixelSize 12 */
+     NavIconSize 18 / NavIconGap 8
+     TitlePixelSize 22 / TextPixelSize 17 / HintPixelSize 15 / StatusPixelSize 16 / LogPixelSize 12
+
+   ---- 配色令牌（QSS 没有变量，换主题就按这组值全局替换）----
+     侧栏底   #2C3A4B      侧栏顶条 #25313F      侧栏文字 #A9B7C6
+     侧栏悬停 #36455A      侧栏选中 #3B82F6
+     页面底   #F4F7FB      卡片白   #FFFFFF      描边     #DDE3EC
+     主文字   #2C3A4B      次文字   #5A6B7F
+     强调     #3B82F6      强调按下 #2563EB
+     提示条   #FFF6DF / 边 #F0D89A / 字 #7A5A12
+     成功 #1E8E3E    警告 #B06000    错误 #C62828
+   ------------------------------------------------------------------ */
 
 /* ---- 软键盘（纯 QWidget，贴底停靠）----
    键高/间距与 widgets/uimetrics.h 的 SoftKeyHeight / SoftKeySpacing 对应：
    40px 高，4 行 + 3 道间距 + 上下边距 8 = 185px */
 #softKeyboard {
     background-color: #E8EDF5;
-    border-top: 2px solid #4187F0;
+    border-top: 2px solid #3B82F6;
 }
 #softKeyboard QPushButton#softKey {
     background-color: #FFFFFF;
-    color: #2F3A4A;
-    border: 1px solid #C8D5EA;
-    border-radius: 5px;
+    color: #2C3A4B;
+    border: 1px solid #D3DDEB;
+    border-radius: 6px;
     font-size: 18px;
 }
+#softKeyboard QPushButton#softKey:hover { background-color: #F4F8FF; }
 #softKeyboard QPushButton#softKey:pressed { background-color: #DCE8FA; }
 #softKeyboard QPushButton#softKeyAccent {
-    background-color: #D7E0EE;
-    color: #2F3A4A;
-    border: 1px solid #BCC9DD;
-    border-radius: 5px;
+    background-color: #DDE5F1;
+    color: #2C3A4B;
+    border: 1px solid #C3D0E2;
+    border-radius: 6px;
     font-size: 16px;
 }
-#softKeyboard QPushButton#softKeyAccent:pressed { background-color: #C3CFE2; }
+#softKeyboard QPushButton#softKeyAccent:pressed { background-color: #C9D6E8; }
 #softKeyboard QPushButton#softKeyPrimary {
-    background-color: #4187F0;
+    background-color: #3B82F6;
     color: #FFFFFF;
-    border: 1px solid #2F6FD0;
-    border-radius: 5px;
+    border: 1px solid #2563EB;
+    border-radius: 6px;
     font-size: 16px;
     font-weight: bold;
 }
-#softKeyboard QPushButton#softKeyPrimary:pressed { background-color: #2F6FD0; }
+#softKeyboard QPushButton#softKeyPrimary:pressed { background-color: #2563EB; }
 
-/* 全局有一条 16px 宽的滚动条规则，键盘区域不需要，免得挤掉键宽 */
+/* 全局滚动条很窄，键盘区域不需要，免得挤掉键宽 */
 #softKeyboard QScrollBar { width: 0px; height: 0px; }
 
-#centralRoot { background-color: #F4F6FA; }
+#centralRoot { background-color: #F4F7FB; }
 
-/* 页面滚动区透明：否则内容不满一屏时下半部会露出一大块白色 viewport，
-   和页面底色割裂，看起来像"空了一块" */
-#basePage QScrollArea,
-#basePage QScrollArea > QWidget > QWidget { background: transparent; border: none; }
-
-#navPanel { background-color: #2F3A4A; }
+/* ---- 左侧导航 ----
+   收起态只剩居中的 18px 图标（NavCollapsedWidth 56），展开 168。
+   图标与文案由 widgets/navitemdelegate 绘制，这里只管底色与选中态。 */
+#navPanel {
+    background-color: #2C3A4B;
+}
 
 #navToggle {
-    background-color: #3C4A5E;
-    color: #DCE6F5;
+    background-color: #25313F;
+    color: #D7E2F0;
     border: none;
-    border-radius: 4px;
+    border-radius: 6px;
     font-size: 20px;
 }
-#navToggle:hover { background-color: #46566D; }
-#navToggle:pressed { background-color: #4187F0; color: #FFFFFF; }
+#navToggle:hover { background-color: #31414F; }
+#navToggle:pressed { background-color: #3B82F6; color: #FFFFFF; }
 
 #navList {
     background-color: transparent;
-    color: #DCE6F5;
+    color: #A9B7C6;
     font-size: 17px;
     border: none;
     outline: none;
@@ -72,141 +84,310 @@
 #navList::item {
     height: 44px;
     padding-left: 10px;
-    border-radius: 4px;
+    border-radius: 7px;
     margin-bottom: 2px;
 }
-#navList::item:hover { background-color: #3C4A5E; }
-#navList::item:selected { background-color: #4187F0; color: #FFFFFF; }
+#navList::item:hover { background-color: #36455A; color: #E4ECF5; }
+#navList::item:selected { background-color: #3B82F6; color: #FFFFFF; }
 #navList::item:focus { border: none; outline: none; }
 
-/* 导航自己的滚动条：全局那条 16px 宽、带上下箭头，在 56px 收起态里会吃掉半个字宽 */
+/* 导航自己的滚动条：全局那条在 56px 收起态里会吃掉半个图标宽。
+   收起态只剩图标，这条滚动条是唯一的"还有更多项"提示，所以保留 6px，
+   但压成低对比的灰蓝色，免得像一条亮边贴在图标的右侧。 */
 #navList QScrollBar:vertical {
-    width: 8px;
+    width: 6px;
     background: transparent;
     margin: 0;
 }
 #navList QScrollBar::handle:vertical {
-    min-height: 28px;
-    background: #55637A;
+    min-height: 24px;
+    background: #3F4E63;
     border-radius: 3px;
 }
+#navList QScrollBar::handle:vertical:hover { background: #4C5C72; }
 #navList QScrollBar::add-line:vertical,
 #navList QScrollBar::sub-line:vertical { height: 0px; background: transparent; }
 #navList QScrollBar::add-page:vertical,
 #navList QScrollBar::sub-page:vertical { background: transparent; }
 
-#pageTitle   { color: #2F3A4A; font-size: 22px; font-weight: bold; }
-#pageIntro   { color: #3C4457; font-size: 16px; }
+/* ---- 页面骨架（pages/basepage）----
+   #basePage 是每一页的根控件，标题 / 提示条 / 状态行 / 内容区都挂在它下面。 */
+#basePage { background-color: transparent; }
+
+/* 页面滚动区透明：否则内容不满一屏时下半部会露出一大块白色 viewport，
+   和页面底色割裂，看起来像"空了一块" */
+#basePage QScrollArea,
+#basePage QScrollArea > QWidget > QWidget { background: transparent; border: none; }
+
+/* 页面标题：左侧强调色竖条由 pages/basepage 里单独的一条 #pageTitleBar 画，
+   这里只管字号与颜色。标题不加左右缩进，保证与提示条、按钮左边缘对齐。 */
+#pageTitle {
+    color: #2C3A4B;
+    font-size: 22px;
+    font-weight: bold;
+}
+/* 标题前的 4px 强调竖条（高度随标题行高，见 basepage.cpp） */
+#pageTitleBar {
+    background-color: #3B82F6;
+    border-radius: 2px;
+}
+#pageIntro   { color: #48566B; font-size: 16px; }
 #sysInfo     { color: #3C4457; font-size: 16px; background: #FFFFFF;
-               border: 1px solid #C8D5EA; border-radius: 4px; padding: 8px; }
-#pageStatus  { color: #1E8E3E; font-size: 16px; }
+               border: 1px solid #DDE3EC; border-radius: 6px; padding: 9px 12px; }
+/* 状态行是「中性信息」而不是「成功」：很多页显示的是"未连接 / 未上电 / 尚未扫描"，
+   用绿色会读成"一切正常"。状态好坏由底部状态灯表达。 */
+#pageStatus  { color: #3C4457; font-size: 16px; }
 
 #pageHint {
-    background-color: #FFF6E0;
-    border: 1px solid #E8C877;
-    border-radius: 4px;
-    color: #7A5B00;
+    background-color: #FFF6DF;
+    border: 1px solid #F0D89A;
+    border-radius: 6px;
+    color: #7A5A12;
     font-size: 15px;
-    padding: 6px 8px;
+    padding: 7px 10px;
 }
 
+/* ---- 多媒体占位区 ---- */
 #videoPlaceholder {
     background-color: #20262F;
-    border: 1px solid #4A5568;
-    border-radius: 4px;
+    border: 1px solid #3E4A5C;
+    border-radius: 6px;
 }
 /* 子 QLabel 的 color 不会从父控件继承，必须单列一条，否则深底上几乎看不见 */
 #videoPlaceholderText { color: #D5E2F5; font-size: 16px; background: transparent; }
+/* 音量条右侧的播放状态：一行省略号截断，不折行（折行会把音量条顶高） */
+#mediaState { color: #5A6B7F; font-size: 14px; }
 
+/* ---- 进度条（U 盘升级）---- */
 #upgradeProgress {
     min-height: 18px; max-height: 18px;
-    border: 1px solid #C8D5EA;
-    border-radius: 4px;
+    border: 1px solid #DDE3EC;
+    border-radius: 5px;
     background: #FFFFFF;
     text-align: center;
-    color: #2F3A4A;
+    color: #2C3A4B;
     font-size: 12px;
 }
-#upgradeProgress::chunk { background: #4187F0; border-radius: 3px; }
+#upgradeProgress::chunk {
+    background-color: #3B82F6;
+    border-radius: 4px;
+}
 
+/* ---- 日志面板 ---- */
 #logPanel { background-color: transparent; }
-#logTitle { color: #5A6474; font-size: 14px; }
-#logView  { background-color: #FFFFFF; color: #2F3A4A;
-            border: 1px solid #C8D5EA; border-radius: 4px; font-size: 12px; }
+#logTitle { color: #5A6B7F; font-size: 14px; }
+#logView  { background-color: #FFFFFF; color: #2C3A4B;
+            border: 1px solid #DDE3EC; border-radius: 6px; font-size: 12px;
+            padding: 2px 4px; }
 #logClearButton {
     min-height: 28px; max-height: 28px; max-width: 76px;
-    background-color: #EEF2F7; color: #2F3A4A;
-    border: 1px solid #C8D5EA; border-radius: 4px; font-size: 12px;
+    background-color: #EEF3FA; color: #2C3A4B;
+    border: 1px solid #DDE3EC; border-radius: 5px; font-size: 12px;
 }
-#logClearButton:pressed { background-color: #DCE8FA; }
+#logClearButton:hover   { background-color: #E3EBF7; }
+#logClearButton:pressed { background-color: #D6E3F7; }
 
+/* ---- 输入类控件 ----
+   高度与 CardButton(42) 接近，同行并排时不出现明显台阶；
+   focus 用 2px 强调色描边，触摸环境下也看得清当前焦点。 */
 QLineEdit, QComboBox, QSpinBox {
-    min-height: 34px;
+    min-height: 36px;
     max-height: 38px;
     font-size: 16px;
-    color: #3C4457;
+    color: #2C3A4B;
     background-color: #FFFFFF;
-    border: 1px solid #C8D5EA;
-    border-radius: 4px;
-    padding: 0 8px;
+    border: 1px solid #DDE3EC;
+    border-radius: 6px;
+    padding: 0 10px;
+    selection-background-color: #3B82F6;
+    selection-color: #FFFFFF;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 2px solid #4187F0; }
-QComboBox::drop-down { width: 30px; border-left: 1px solid #C8D5EA; }
-QComboBox QAbstractItemView { min-height: 30px; font-size: 16px; selection-background-color: #4187F0; }
-QSpinBox::up-button, QSpinBox::down-button { width: 30px; }
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover { border-color: #C3D2E6; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 2px solid #3B82F6; }
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+    background-color: #F2F4F8; color: #9AA5B1; border-color: #E4E9F0;
+}
+/* 占位符颜色不是 QSS 属性（Qt5 里由 QPalette::PlaceholderText 决定），
+   在 main.cpp 统一设调色板，这里不写无效规则。 */
+
+/* 下拉框：右侧留出箭头区，箭头用 qrc 里的 down_arrow.png（30×30 缩到 12px） */
+QComboBox { padding-right: 32px; }
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 30px;
+    border-left: 1px solid #E8EDF5;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+    background: transparent;
+}
+QComboBox::drop-down:hover { background-color: #F1F6FE; }
+QComboBox::down-arrow {
+    image: url(:/image/Icon/common/down_arrow.png);
+    width: 12px;
+    height: 12px;
+}
+QComboBox::down-arrow:disabled { image: none; }
+QComboBox QAbstractItemView {
+    min-height: 34px;
+    font-size: 16px;
+    color: #2C3A4B;
+    background-color: #FFFFFF;
+    border: 1px solid #DDE3EC;
+    border-radius: 6px;
+    padding: 4px;
+    outline: none;
+    selection-background-color: #3B82F6;
+    selection-color: #FFFFFF;
+}
+
+/* 数字框：上下按钮改成浅底 + 箭头图标，默认的黑三角在深色主题里太跳 */
+QSpinBox { padding-right: 30px; }
+QSpinBox::up-button, QSpinBox::down-button {
+    subcontrol-origin: border;
+    width: 28px;
+    background-color: #F4F7FC;
+    border-left: 1px solid #E8EDF5;
+}
+QSpinBox::up-button {
+    subcontrol-position: top right;
+    border-top-right-radius: 6px;
+    margin: 1px 1px 0 0;
+}
+QSpinBox::down-button {
+    subcontrol-position: bottom right;
+    border-bottom-right-radius: 6px;
+    margin: 0 1px 1px 0;
+}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background-color: #E7EFFB; }
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed { background-color: #D6E3F7; }
+QSpinBox::up-arrow {
+    image: url(:/image/Icon/common/up_arrow.png);
+    width: 10px;
+    height: 10px;
+}
+QSpinBox::down-arrow {
+    image: url(:/image/Icon/common/down_arrow.png);
+    width: 10px;
+    height: 10px;
+}
+QSpinBox::up-arrow:disabled, QSpinBox::down-arrow:disabled { image: none; }
 
 QPlainTextEdit {
     font-size: 14px;
     color: #3C4457;
     background-color: #FFFFFF;
-    border: 1px solid #C8D5EA;
-    border-radius: 4px;
+    border: 1px solid #DDE3EC;
+    border-radius: 6px;
 }
 
-QSlider { min-height: 30px; }
-QSlider::groove:horizontal { height: 6px; background: #C8D5EA; border-radius: 3px; }
-QSlider::sub-page:horizontal { background: #4187F0; border-radius: 3px; }
+/* ---- 列表（WiFi 扫描 / 蓝牙扫描 / 下拉弹层）---- */
+QListView, QTreeView, QTableView {
+    background-color: #FFFFFF;
+    alternate-background-color: #F7FAFE;
+    color: #2C3A4B;
+    border: 1px solid #DDE3EC;
+    border-radius: 6px;
+    outline: none;
+    font-size: 16px;
+}
+/* 扫描列表多数时间没有内容（还没扫 / 扫完是空的），
+   纯白的空框在浅灰页面上很扎眼，改用接近底的底色，空态也只是"一块淡底"。 */
+#wifiScanView, #btScanView {
+    background-color: #FBFCFE;
+    alternate-background-color: #F5F8FD;
+}
+QListView::item, QTreeView::item, QTableView::item {
+    min-height: 34px;
+    padding: 4px 10px;
+    border: none;
+}
+QListView::item:hover, QTreeView::item:hover, QTableView::item:hover {
+    background-color: #EAF2FE;
+}
+QListView::item:selected, QTreeView::item:selected, QTableView::item:selected {
+    background-color: #3B82F6;
+    color: #FFFFFF;
+}
+QHeaderView::section {
+    background-color: #F4F7FC;
+    color: #3C4457;
+    border: none;
+    border-bottom: 1px solid #DDE3EC;
+    padding: 6px 10px;
+    font-size: 14px;
+}
+
+/* ---- 滑块（音量 / 进度）---- */
+QSlider { min-height: 32px; }
+QSlider::groove:horizontal { height: 6px; background: #DDE3EC; border-radius: 3px; }
+QSlider::sub-page:horizontal { background: #3B82F6; border-radius: 3px; }
+QSlider::add-page:horizontal { background: #DDE3EC; border-radius: 3px; }
 QSlider::handle:horizontal {
-    width: 22px; height: 22px; margin: -8px 0;
-    background: #FFFFFF; border: 2px solid #4187F0; border-radius: 11px;
+    width: 22px; height: 22px; margin: -9px 0;
+    background: #FFFFFF; border: 2px solid #3B82F6; border-radius: 11px;
 }
+QSlider::handle:horizontal:hover { border-color: #2563EB; }
 
+/* ---- 状态栏（时间 / WiFi / ETH / ADB / BT）---- */
 QStatusBar, #statusBar {
-    background-color: #EEF2F7;
-    border-top: 1px solid #C8D5EA;
-    color: #2F3A4A;
+    background-color: #FFFFFF;
+    border-top: 1px solid #E3E9F2;
+    color: #2C3A4B;
     font-size: 14px;
 }
 QStatusBar::item { border: none; }
-#clockLabel { color: #2F3A4A; font-size: 14px; padding-right: 8px; }
+#clockLabel { color: #44536A; font-size: 14px; padding-right: 10px; }
 
-QScrollBar:vertical { width: 16px; background: transparent; margin: 12px 0 12px 0; }
-QScrollBar::handle:vertical { min-height: 28px; background: #C8D5EA; border-radius: 7px; }
-QScrollBar::sub-line:vertical {
-    height: 12px; subcontrol-position: top; subcontrol-origin: margin;
-    image: url(:/image/Icon/common/up_arrow.png);
+/* ---- 滚动条 ----
+   板端是触摸屏，滚轮箭头既难点又占宽度，统一去掉，只留滑块；
+   10px 宽在 800 宽屏上比原来的 16px 少吃掉 6px 内容宽度。 */
+QScrollBar:vertical {
+    width: 10px;
+    background: transparent;
+    margin: 3px 1px 3px 0;
 }
-QScrollBar::add-line:vertical {
-    height: 12px; subcontrol-position: bottom; subcontrol-origin: margin;
-    image: url(:/image/Icon/common/down_arrow.png);
+QScrollBar::handle:vertical {
+    min-height: 32px;
+    background: #C7D4E6;
+    border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover { background: #AFC1DA; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px; background: transparent; border: none;
 }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 
-QScrollBar:horizontal { height: 16px; background: transparent; margin: 0 12px 0 12px; }
-QScrollBar::handle:horizontal { min-width: 28px; background: #C8D5EA; border-radius: 7px; }
-QScrollBar::sub-line:horizontal {
-    width: 12px; subcontrol-position: left; subcontrol-origin: margin;
-    image: url(:/image/Icon/common/left_arrow.png);
+QScrollBar:horizontal {
+    height: 10px;
+    background: transparent;
+    margin: 0 3px 1px 3px;
 }
-QScrollBar::add-line:horizontal {
-    width: 12px; subcontrol-position: right; subcontrol-origin: margin;
-    image: url(:/image/Icon/common/right_arrow.png);
+QScrollBar::handle:horizontal {
+    min-width: 32px;
+    background: #C7D4E6;
+    border-radius: 5px;
+}
+QScrollBar::handle:horizontal:hover { background: #AFC1DA; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px; background: transparent; border: none;
 }
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
+QAbstractScrollArea::corner { background: transparent; border: none; }
+
+/* ---- 提示气泡 ---- */
+QToolTip {
+    background-color: #2C3A4B;
+    color: #E4ECF5;
+    border: 1px solid #3B82F6;
+    border-radius: 4px;
+    padding: 5px 8px;
+    font-size: 14px;
+}
 
 /* ---- GPADC 按键页：一行一个「按键 → 动作」 ----
    说明列固定 150px（最长一条是 "K3  键码 373 · 0x175"），
    次数列 56px 右对齐，剩下的宽度全给动作下拉框。 */
 #keyCaption { color: #3C4457; font-size: 16px; }
-#keyCount   { color: #2F6FD0; font-size: 16px; font-weight: bold; }
-QComboBox#keyActionBox { min-height: 34px; }
+#keyCount   { color: #2563EB; font-size: 16px; font-weight: bold; }
+QComboBox#keyActionBox { min-height: 36px; }

@@ -23,7 +23,6 @@ private:
     QComboBox *m_bitrate;
     QComboBox *m_frameType;
     QSpinBox  *m_period;
-    QLabel    *m_status;
 };
 
 #endif // CANPAGE_H

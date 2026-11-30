@@ -27,28 +27,31 @@ void WebSharePage::buildContent()
     QWidget *row = new QWidget(this);
     QHBoxLayout *rowLayout = new QHBoxLayout(row);
     rowLayout->setContentsMargins(0, 0, 0, 0);
-    rowLayout->setSpacing(18);
+    rowLayout->setSpacing(14);
 
+    // 二维码边长吃掉的是整页的高度预算：228 时右下角「可访问目录」那行会被
+    // 滚动区裁掉一半，看起来像布局错位。190 仍能被常见手机在 30cm 内扫到
+    // （QrCodeWidget 内部按整数倍缩放，不会糊）。
     m_qr = new QrCodeWidget(row);
-    m_qr->setFixedSize(228, 228);
+    m_qr->setFixedSize(190, 190);
     rowLayout->addWidget(m_qr, 0, Qt::AlignTop);
 
     QWidget *column = new QWidget(row);
     QVBoxLayout *columnLayout = new QVBoxLayout(column);
     columnLayout->setContentsMargins(0, 0, 0, 0);
-    columnLayout->setSpacing(8);
+    columnLayout->setSpacing(6);
 
     m_url = new QLabel(tr("地址：-"), column);
     m_url->setObjectName(QStringLiteral("pageStatus"));
     m_url->setWordWrap(true);
     m_url->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_url->setMinimumHeight(48);
+    m_url->setMinimumHeight(40);
     columnLayout->addWidget(m_url);
 
     m_info = new QLabel(tr("状态：未启动"), column);
     m_info->setObjectName(QStringLiteral("pageStatus"));
     m_info->setWordWrap(true);
-    m_info->setMinimumHeight(48);
+    m_info->setMinimumHeight(40);
     columnLayout->addWidget(m_info);
 
     QHBoxLayout *buttons = new QHBoxLayout;

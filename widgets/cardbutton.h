@@ -20,6 +20,9 @@ public:
     // 避免「总览按钮常驻蓝色 + 列表项选中蓝」两个控件同时像被选中。
     void setNavMode(bool navMode);
     void setHighlighted(bool highlighted);
+    // 导航栏图标的图标键（见 widgets/navicons.h，如 "home"）。
+    // 收起态只画图标且居中，展开态图标在左、文案在右；空串表示不画图标。
+    void setIconKey(const QString &key);
 
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
@@ -29,6 +32,7 @@ protected:
 
 private:
     QString m_description;
+    QString m_iconKey;
     bool    m_accent;
     bool    m_navMode;
     bool    m_highlighted;

@@ -2,10 +2,11 @@
 #include "cardbutton.h"
 #include "uimetrics.h"
 
-#include <QLabel>
-#include <QScrollArea>
 #include <QFrame>
 #include <QGridLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QScrollArea>
 #include <QVBoxLayout>
 
 BasePage::BasePage(const QString &title, QWidget *parent)
@@ -24,13 +25,29 @@ BasePage::BasePage(const QString &title, QWidget *parent)
                              UiMetrics::PageMarginH, UiMetrics::PageMarginBot);
     root->setSpacing(UiMetrics::PageSpacing);
 
-    QLabel *titleLabel = new QLabel(m_title, this);
+    // 标题行：左侧 4px 强调竖条 + 标题文字。
+    // 竖条单独做成一个部件（而不是给标题加 border-left），是为了让标题文字
+    // 与下方提示条、按钮保持同一条左边缘——border-left 会把文字整体右推。
+    QWidget *titleRow = new QWidget(this);
+    QHBoxLayout *titleLayout = new QHBoxLayout(titleRow);
+    titleLayout->setContentsMargins(0, 0, 0, 0);
+    titleLayout->setSpacing(8);
+
+    QFrame *bar = new QFrame(titleRow);
+    bar->setObjectName(QStringLiteral("pageTitleBar"));
+    bar->setFixedWidth(4);
+    bar->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+    titleLayout->addWidget(bar);
+
+    QLabel *titleLabel = new QLabel(m_title, titleRow);
     titleLabel->setObjectName(QStringLiteral("pageTitle"));
     QFont f = titleLabel->font();
     f.setPixelSize(UiMetrics::TitlePixelSize);
     f.setBold(true);
     titleLabel->setFont(f);           // 只改字号/粗细，字体族交 fontconfig
-    root->addWidget(titleLabel);
+    titleLayout->addWidget(titleLabel);
+    titleLayout->addStretch(1);
+    root->addWidget(titleRow);
 
     m_hint = new QLabel(this);
     m_hint->setObjectName(QStringLiteral("pageHint"));
@@ -100,6 +117,32 @@ void BasePage::setHint(const QString &text)
 void BasePage::setStatus(const QString &text)
 {
     m_status->setText(text);
+
+    // 状态行按「说得通的最坏情况」上色，而不是一律绿色：
+    //   · 明确的失败（失败 / 错误 / 拒绝 / 不存在）→ 错误红
+    //   · 未就绪 / 未发现（未连接 / 未检测到 / 未上电 / 尚未 / 超时）→ 警告橙
+    //   · 明确的成功结论（完成 / 通过 / 运行中）→ 成功绿
+    //   · 其余（就绪 / 一般提示）→ 中性深灰
+    // 之前所有页面都固定绿色，于是「未连接」「未检测到 U 盘」也绿着显示，
+    // 现场读起来像一切正常。
+    // 「未连接 / 未检测到」归橙色而不是红色：这两个在桌面调试和未插外设时
+    // 是正常状态，用红色会让首屏长期挂着一条红字。
+    QString color = QStringLiteral("#3C4457");
+    if (text.contains(tr("失败")) || text.contains(tr("错误"))
+            || text.contains(tr("不存在")) || text.contains(tr("拒绝"))) {
+        color = QStringLiteral("#C62828");
+    } else if (text.contains(tr("未连接")) || text.contains(tr("未检测到"))
+               || text.contains(tr("未上电")) || text.contains(tr("尚未"))
+               || text.contains(tr("暂无")) || text.contains(tr("超时"))
+               || text.contains(tr("未获取")) || text.contains(tr("未启动"))
+               || text.contains(tr("未发现")) || text.contains(tr("无输出"))) {
+        color = QStringLiteral("#B06000");
+    } else if (text.contains(tr("完成")) || text.contains(tr("通过"))
+               || text.contains(tr("已检测到")) || text.contains(tr("运行中"))) {
+        color = QStringLiteral("#1E8E3E");
+    }
+
+    m_status->setStyleSheet(QStringLiteral("color: %1;").arg(color));
 }
 
 void BasePage::addWidget(QWidget *widget)

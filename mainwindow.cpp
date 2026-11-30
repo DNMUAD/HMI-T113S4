@@ -3,6 +3,7 @@
 #include "basepage.h"
 #include "cardbutton.h"
 #include "logpanel.h"
+#include "navitemdelegate.h"
 #include "navigationbus.h"
 #include "pagefactory.h"
 #include "serviceregistry.h"
@@ -28,8 +29,10 @@
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
     , m_navPanel(nullptr)
+    , m_navLayout(nullptr)
     , m_nav(nullptr)
     , m_navToggle(nullptr)
+    , m_navDelegate(nullptr)
     , m_stack(nullptr)
     , m_homeButton(nullptr)
     , m_log(nullptr)
@@ -81,6 +84,7 @@ void MainWindow::buildUi()
     QVBoxLayout *leftLayout = new QVBoxLayout(m_navPanel);
     leftLayout->setContentsMargins(8, 8, 8, 8);
     leftLayout->setSpacing(UiMetrics::PageSpacing);
+    m_navLayout = leftLayout;
 
     // 收起按钮：800x480 下功能区放不下，靠它把导航让出来
     m_navToggle = new QPushButton(QStringLiteral("☰"), m_navPanel);
@@ -96,6 +100,7 @@ void MainWindow::buildUi()
     home->setObjectName(QStringLiteral("homeButton"));
     home->setNavMode(true);              // 与导航列表同一套选中语义
     home->setHighlighted(true);          // 启动停在总览页
+    home->setIconKey(QStringLiteral("home"));   // 与导航项同一套图标（navicons）
     home->setMinimumHeight(UiMetrics::NavItemHeight);   // 与导航项等高，纵向对齐
     home->setMaximumHeight(UiMetrics::NavItemHeight);
     connect(home, &QPushButton::clicked, this, [this]() { setCurrentPage(0); });
@@ -111,10 +116,17 @@ void MainWindow::buildUi()
     QFont navFont = m_nav->font();
     navFont.setPixelSize(UiMetrics::NavPixelSize);
     m_nav->setFont(navFont);
+    // 图标 + 文案由专用委托绘制（收起态只留居中图标，不额外占宽）
+    m_navDelegate = new NavItemDelegate(m_nav);
+    m_navDelegate->setIconSize(UiMetrics::NavIconSize);
+    m_navDelegate->setIconGap(UiMetrics::NavIconGap);
+    m_nav->setItemDelegate(m_navDelegate);
     // 只监听用户点击，不用 currentRowChanged：
     // 后者反映的是列表内部 current 状态（Qt 会自动把第一项设为 current，
     // 显示/刷新时也可能补发），把它当"用户切页"会误触发，
     // 并且「切走再点回同一项」时 currentRow 没变化、信号压根不发。
+    // 导航项悬停时要有高亮反馈，委托里也用它区分普通/悬停图标色
+    m_nav->setMouseTracking(true);
     connect(m_nav, &QListWidget::itemClicked, this, &MainWindow::onNavItemClicked);
     connect(m_nav, &QListWidget::itemActivated, this, &MainWindow::onNavItemClicked);
     leftLayout->addWidget(m_nav, 1);
@@ -140,25 +152,44 @@ void MainWindow::buildUi()
     setCentralWidget(central);
 }
 
-// 导航展开 / 收起。收起时只留 56px 窄条，列表项显示首字，总览按钮缩成「总」。
+// 导航展开 / 收起。收起时只留 56px 窄条，列表项只剩居中图标，总览按钮同样只剩图标。
 // 幂等：重复调用只是重排一次，便于构造期/改尺寸后统一重刷。
 void MainWindow::setNavCollapsed(bool collapsed)
 {
     m_navCollapsed = collapsed;
 
     m_navPanel->setFixedWidth(collapsed ? UiMetrics::NavCollapsedWidth : UiMetrics::NavWidth);
-    m_nav->setFixedWidth(collapsed ? UiMetrics::NavCollapsedWidth - 16
-                                   : UiMetrics::NavListWidth);
-    // QSS 给 #navList::item 设了 padding-left:10px，收起态下会把单字挤出去。
+    // 收起态把左右边距压到 (8,2)：面板只有 56 宽，原来的 8+8 会让内容区只剩 40，
+    // 再被 6px 滚动条吃掉就放不下 18px 图标 + 左右余量了。
+    if (m_navLayout) {
+        m_navLayout->setContentsMargins(collapsed ? UiMetrics::NavCollapsedMargin : 8,
+                                        collapsed ? 6 : 8,
+                                        collapsed ? UiMetrics::NavCollapsedMarginR : 8,
+                                        collapsed ? 8 : 8);
+        m_navLayout->setSpacing(collapsed ? 4 : UiMetrics::PageSpacing);
+    }
+    // 列表宽度跟着面板内容区走；项宽再扣掉列表自己的滚动条，
+    // 否则选中底色会滑到滚动条底下、收起态图标也会被挤偏。
+    const int listWidth = collapsed ? UiMetrics::NavCollapsedListWidth
+                                    : UiMetrics::NavListWidth;
+    const int itemWidth = listWidth - UiMetrics::NavScrollBarWidth;
+    m_nav->setFixedWidth(listWidth);
+    // QSS 给 #navList::item 设了 padding-left:10px，收起态下会把居中图标挤偏。
     // 收起时用内联样式覆盖（内联优先级高于 QSS 规则），展开时清空回到 QSS。
     m_nav->setStyleSheet(collapsed
         ? QStringLiteral("#navList::item { padding-left: 0px; padding-right: 0px; }")
         : QString());
     m_navToggle->setText(collapsed ? QStringLiteral("»") : QStringLiteral("☰"));
 
+    if (m_navDelegate)
+        m_navDelegate->setCollapsed(collapsed);
+
     if (m_homeButton) {
-        m_homeButton->setText(collapsed ? tr("总") : tr("总 览"));
+        // 收起态把文案清空，委托随即只画居中的图标；展开态恢复完整文案。
+        // 文案与图标分开存，避免「总」这种截断字进到翻译/可访问文本里。
+        m_homeButton->setText(collapsed ? QString() : tr("总 览"));
         m_homeButton->setToolTip(collapsed ? tr("总览") : QString());
+        m_homeButton->update();
     }
 
     for (int i = 0; i < m_nav->count(); ++i) {
@@ -166,14 +197,13 @@ void MainWindow::setNavCollapsed(bool collapsed)
         const QString full = item->data(Qt::UserRole).toString();
         if (full.isEmpty())
             continue;
-        // 收起态取前两个字：单字会有歧义（总览/多媒体/以太网/ADB 都可能被压成同一个字）
-        item->setText(collapsed ? full.left(2) : full);
+        // 文案始终保留完整名称，收起只改可见性观感：委托按 collapsed 决定是否绘制文字，
+        // 因此不会出现「收起→展开」后文案被压成两个字且再也回不来的问题。
+        item->setText(full);
         item->setToolTip(collapsed ? full : QString());
         item->setTextAlignment(collapsed ? (Qt::AlignVCenter | Qt::AlignHCenter)
                                          : (Qt::AlignVCenter | Qt::AlignLeft));
-        item->setSizeHint(QSize(collapsed ? UiMetrics::NavCollapsedWidth - 16
-                                          : UiMetrics::NavListWidth,
-                                UiMetrics::NavItemHeight));
+        item->setSizeHint(QSize(itemWidth, UiMetrics::NavItemHeight));
     }
 }
 
@@ -200,6 +230,14 @@ void MainWindow::toggleNav()
 {
     m_navUserOverride = true;           // 手动切过就固定住，不再被 resizeEvent 覆盖
     setNavCollapsed(!m_navCollapsed);
+}
+
+// 供 --nav-collapsed / --nav-expanded 回归用：直接锁定用户选择，
+// 这样 1024x600 下也能截到收起态，不必手动点 ☰。
+void MainWindow::forceNavCollapsed(bool collapsed)
+{
+    m_navUserOverride = true;
+    setNavCollapsed(collapsed);
 }
 
 void MainWindow::resizeEvent(QResizeEvent *event)
@@ -251,7 +289,10 @@ void MainWindow::buildPages()
             continue;                       // 总览页不占导航项
 
         QListWidgetItem *item = new QListWidgetItem(entry.navText, m_nav);
-        item->setData(Qt::UserRole, entry.navText);      // 收起态显示首字时用
+        // entry.id 既是页面 id 也是图标键（见 widgets/navicons.cpp），
+        // 委托取它来决定画哪枚图标；收起/展开都不需要改这个值。
+        item->setData(NavItemDelegate::IconRole, entry.id);
+        item->setData(Qt::UserRole, entry.navText);      // 展开态恢复完整文案时用
         item->setSizeHint(QSize(UiMetrics::NavListWidth, UiMetrics::NavItemHeight));
         item->setTextAlignment(Qt::AlignVCenter | Qt::AlignLeft);
         m_navPages << stackIndex;

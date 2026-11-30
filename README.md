@@ -38,8 +38,10 @@ HMI-T113S4/
 │                           i2cservice rs485service gpadcservice mediaservice
 │                           fileservice(路径沙箱) webshareservice(网页管理编排)
 ├── widgets/                uimetrics.h(尺寸唯一来源) LogPanel CardButton StatusDot QrCodeWidget
+│                           navicons(左导航线性图标) navitemdelegate(导航项绘制)
 ├── resources/              qss/style.qss、i18n/*.ts、web/(手机端网页) → 构建期产出 *.qm
 ├── docs/DESIGN-PATTERNS.md 每个设计模式「在哪 / 为什么 / 替代了什么」
+├── docs/UI-STYLE.md         界面样式与左导航图标：配色令牌 / 800x480 一屏约束 / 状态行配色
 ├── docs/GPADC.md             K1/K2/K3 的键码来源、命名坑、动作表与绑定持久化
 ├── docs/WEB-FILE-MANAGER.md 扫码文件管理：接口表 / 安全模型 / 与 FongMi 的对应
 ├── docs/UPGRADE.md          U 盘升级：包格式 / 挂载点识别 / 上板排查

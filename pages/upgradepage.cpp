@@ -27,6 +27,20 @@ QString targetName(const QString &target)
     return QObject::tr("配置");
 }
 
+// 安装路径缩写：只保留末尾两段。
+// 板端是 "/QtApplication"（本来就短，原样返回）；桌面 Kit 是
+// ".../build/_upgrade_target/QtApplication"，40+ 字符在 800 宽下会折行，
+// 把下两排按钮顶出可视区。判据是「落在 /QtApplication」而不是前缀目录，
+// 所以末两段足以确认。
+QString shortInstallPath(const QString &path)
+{
+    const QStringList parts = path.split(QLatin1Char('/'), QString::SkipEmptyParts);
+    if (parts.size() <= 2)
+        return path;
+    return QStringLiteral("…/") + parts.at(parts.size() - 2) + QLatin1Char('/')
+           + parts.last();
+}
+
 } // namespace
 
 UpgradePage::UpgradePage(QWidget *parent)
@@ -58,28 +72,36 @@ void UpgradePage::buildContent()
     m_progress->setFormat(tr("%p%"));
     addWidget(m_progress);
 
+    // 四个按钮都用单行高度（42px），说明文字放 tooltip。
+    // 两行 54px 的版本在 800x480 上会让「重启生效 / 回滚」那一排被滚动区切掉一半，
+    // 而这两排按钮只有在滚动区里才点得到——比少一行副标题严重得多。
+    // 按钮文字本身已经说清动作，副标题属于"锦上添花"信息。
     QGridLayout *grid = addGrid();
 
     m_verifyBtn = newButton(tr("校验升级包"), []() {
         UpgradeService::instance()->verify();
-    }, tr("逐文件比对 SHA-256"));
+    }, QString());
+    m_verifyBtn->setToolTip(tr("逐文件比对 SHA-256"));
     grid->addWidget(m_verifyBtn, 0, 0);
 
     m_installBtn = newButton(tr("立即升级"), [this]() {
         UpgradeService *svc = UpgradeService::instance();
         svc->install();
         // 安装是异步逐文件的，完成后由 onStateChanged 打开重启按钮
-    }, tr("覆盖主程序/翻译/配置"), true);
+    }, QString(), true);
+    m_installBtn->setToolTip(tr("覆盖主程序 / 翻译 / 配置"));
     grid->addWidget(m_installBtn, 0, 1);
 
     m_restartBtn = newButton(tr("重启生效"), []() {
         UpgradeService::instance()->restart();
-    }, tr("sync 后重启设备"));
+    }, QString());
+    m_restartBtn->setToolTip(tr("sync 后重启设备"));
     grid->addWidget(m_restartBtn, 1, 0);
 
     m_rollbackBtn = newButton(tr("回滚"), []() {
         UpgradeService::instance()->rollback();
-    }, tr("用 .bak 恢复上一版"));
+    }, QString());
+    m_rollbackBtn->setToolTip(tr("用 .bak 恢复上一版"));
     grid->addWidget(m_rollbackBtn, 1, 1);
 
     UpgradeService *svc = UpgradeService::instance();
@@ -149,7 +171,13 @@ void UpgradePage::refreshView()
     lines << tr("当前版本：%1").arg(svc->currentVersion());
     // 装到哪一行：本板必须落到 /QtApplication（S70launcher 的第一候选），
     // 写 /usr/bin 会被忽略，升级「显示成功却不生效」。这行让现场一眼看出落点。
-    lines << tr("安装到：%1").arg(UpgradeService::binInstallPath());
+    //
+    // 路径太长会折行（板端只有 "/QtApplication" 不会，但桌面 Kit 的安装路径
+    // 是 .../build/_upgrade_target/QtApplication，40+ 字符），800 宽下折成两行
+    // 正好把下面两排按钮顶进滚动区。这里只显示末两段 + 全文进 tooltip：
+    // 关键是让现场确认「落点在 /QtApplication」，前缀目录不是判据。
+    const QString installPath = UpgradeService::binInstallPath();
+    lines << tr("安装到：%1").arg(shortInstallPath(installPath));
     if (svc->needsRestart())
         lines << tr("待生效：v%1（重启后生效）").arg(svc->pendingVersion());
 

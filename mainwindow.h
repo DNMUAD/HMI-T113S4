@@ -15,11 +15,13 @@ class QStackedWidget;
 class QLabel;
 class QTimer;
 class QPushButton;
+class QVBoxLayout;
 class BasePage;
 class CardButton;
 class LogPanel;
 class SoftKeyboard;
 class StatusDot;
+class NavItemDelegate;
 
 // 左导航(QListWidget 168px，可收起成 56px 窄条) + 内容区 QStackedWidget
 // + 统一 LogPanel + 状态栏(时间 / WiFi / ETH / ADB)
@@ -36,6 +38,10 @@ public:
 
 public slots:
     void setCurrentPage(int stackIndex);   // 0=总览，1..9=9 个功能页
+    // 强制导航收起 / 展开，并锁定为用户选择（不再被窗口宽度自动改回去）。
+    // 给 --nav-collapsed / --nav-expanded + --shot 的 UI 回归用：
+    // 收起态只剩图标，是这次改版最需要截图核对的状态。
+    void forceNavCollapsed(bool collapsed);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -66,8 +72,10 @@ private:
     int stackIndexOfPageId(const QString &pageId) const;   // 找不到返回 -1
 
     QWidget        *m_navPanel;
+    QVBoxLayout    *m_navLayout;
     QListWidget    *m_nav;
     QPushButton    *m_navToggle;
+    NavItemDelegate *m_navDelegate;
     QStackedWidget *m_stack;
     CardButton     *m_homeButton;
     LogPanel       *m_log;

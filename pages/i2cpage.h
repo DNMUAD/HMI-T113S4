@@ -17,7 +17,6 @@ protected:
     void buildContent() override;
 
 private:
-    QLabel   *m_result;
     QSpinBox *m_address;
     QSpinBox *m_register;
 };
