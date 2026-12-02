@@ -365,7 +365,8 @@ void WifiService::restartLink()
                                    .describe(tr("启动链路")),
                                    tr("启动 wifi_daemon")));
 
-    // 第三步按所选模式：STA 用 -o sta 开启；AP 用 -f sta 让位（AP 由「开启」按钮单独开）
+    // 第三步按所选模式：STA 先开自动重连再 -o sta；AP 用 -f sta 让位
+    // （AP 由「开启」按钮单独开）
     if (m_mode == ModeAp) {
         seq->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
                                   .arg(QStringLiteral("-f")).arg(QStringLiteral("sta"))
@@ -373,9 +374,14 @@ void WifiService::restartLink()
                                   tr("关闭 STA 让位给 AP")));
     } else {
         seq->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
-                                  .arg(QStringLiteral("-o")).arg(QStringLiteral("sta"))
-                                  .timeout(5000),
-                                  tr("开启 STA 模式")));
+                                  .arg(QStringLiteral("-a")).arg(QStringLiteral("enable"))
+                                  .timeout(5000)
+                                  .describe(tr("开启自动重连")),
+                                  tr("开启自动重连")))
+                ->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
+                                       .arg(QStringLiteral("-o")).arg(QStringLiteral("sta"))
+                                       .timeout(5000),
+                                       tr("开启 STA 模式")));
     }
 
     // 重启完要重新取一次状态；用 finished 信号而不是在这里直接 refresh
@@ -409,9 +415,18 @@ void WifiService::runAction(Action action)
                                   5000);
         return;
     case ActEnterSta:
+        // 先 wifi -a enable 再 wifi -o sta：先开自动重连，再切 STA 模式。
+        // 拆成两个动作而不是在这里连发两条命令，是为了复用现有的
+        // 「单 job 状态机」—— m_actionJob 只有一个槽，同时飞两条会互相覆盖。
+        // ActAutoReconnect 结束后会自动转到 ActEnterSta。
         publish(DeviceBusy, tr("开启 STA"));
+        runAction(ActAutoReconnect);
+        return;
+    case ActAutoReconnect:
+        // 自动重连是便利功能，失败也不该阻断 STA 起来，
+        // 所以在 finishAction 里只 warn 然后继续切 STA。
         m_actionJob = runner->run(resolveCommand(QStringLiteral("wifi")),
-                                  QStringList() << QStringLiteral("-o") << QStringLiteral("sta"),
+                                  QStringList() << QStringLiteral("-a") << QStringLiteral("enable"),
                                   5000);
         return;
     case ActEnterFSta:
@@ -487,6 +502,18 @@ void WifiService::finishAction(Action action, bool ok, const QString &out)
             m_pendingScanAfterSta = false;
             scan();
         }
+        return;
+
+    case ActAutoReconnect:
+        // 自动重连只是便利功能：失败只记 warn，然后照样切 STA。
+        // 若在这里 return，一个次要命令的失败会把整个 STA 开关流程卡死，
+        // 用户会看到「点切到STA没反应」。
+        if (ok)
+            LogPanel::post(tr("已开启 WiFi 自动重连"), LogPanel::Info);
+        else
+            LogPanel::post(tr("开启自动重连失败（%1），继续切换 STA")
+                               .arg(out.trimmed()), LogPanel::Warn);
+        runAction(ActEnterSta);
         return;
 
     case ActEnterFSta:
@@ -810,6 +837,11 @@ CommandSequence *WifiService::makeConnectSequence(const QString &ssid, const QSt
                                        .timeout(5000)
                                        .describe(tr("确保链路")),
                                    tr("确保链路")))
+            ->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
+                                   .arg(QStringLiteral("-a")).arg(QStringLiteral("enable"))
+                                   .timeout(5000)
+                                   .describe(tr("开启自动重连")),
+                                   tr("开启自动重连")))
             ->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
                                    .arg(QStringLiteral("-o")).arg(QStringLiteral("sta"))
                                    .timeout(5000),

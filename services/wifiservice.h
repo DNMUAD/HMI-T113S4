@@ -116,6 +116,7 @@ private:
     {
         ActNone = 0,
         ActLinkStart,       // 补跑 S41wifi start
+        ActAutoReconnect,   // wifi -a enable（切 STA 前的准备步骤）
         ActEnterSta,        // wifi -o sta
         ActEnterFSta,       // wifi -f sta（进 AP 前让位）
         ActOpenAp,          // wifi -o ap ...

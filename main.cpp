@@ -273,7 +273,7 @@ int main(int argc, char *argv[])
     // 字号统一改用像素（见 UiMetrics），不再受 DPI 影响。
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("HMI-T113S4"));
-    app.setApplicationVersion(QStringLiteral("1.6.0"));
+    app.setApplicationVersion(QStringLiteral("1.7.1"));
     app.setOrganizationName(QStringLiteral("DNMUAD"));
 
     qInstallMessageHandler(hmiMessageHandler);

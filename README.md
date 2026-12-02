@@ -43,6 +43,7 @@ HMI-T113S4/
 ├── docs/DESIGN-PATTERNS.md 每个设计模式「在哪 / 为什么 / 替代了什么」
 ├── docs/UI-STYLE.md         界面样式与左导航图标：配色令牌 / 800x480 一屏约束 / 状态行配色
 ├── docs/GPADC.md             K1/K2/K3 的键码来源、命名坑、动作表与绑定持久化
+├── docs/RS485.md             UART2/UART4 两路 RS485：自动收发电路、设备节点、设备树核对
 ├── docs/WEB-FILE-MANAGER.md 扫码文件管理：接口表 / 安全模型 / 与 FongMi 的对应
 ├── docs/UPGRADE.md          U 盘升级：包格式 / 挂载点识别 / 上板排查
 ├── etc/hmi.ini             板端配置样例
@@ -72,7 +73,7 @@ HMI-T113S4/
 | 设备状态统一出口 | `core/statusbus.*`：服务 `publish(DeviceStatus)`，状态栏与页面 `subscribe` |
 | LogPanel 只读、限 500 行、全局统一 | `widgets/logpanel.*`：`setReadOnly(true)` + `setMaximumBlockCount(500)`；`MainWindow` 持唯一实例，页面共用 |
 | 触摸友好 | 尺寸集中在 `widgets/uimetrics.h`：导航 168px、项高 42px、按钮 42/58px、字号 14–18pt。42px 仍是 ≥44px 级别的可触摸目标，板端嫌小可一处调回 |
-| root 直接访问设备节点 | `I2cService` `/dev/i2c-2`、`Rs485Service` `/dev/ttyS2`、`GpadcService` `/dev/input/eventN` |
+| root 直接访问设备节点 | `I2cService` `/dev/i2c-2`、`Rs485Service` `/dev/ttyS2` + `/dev/ttyS4`、`GpadcService` `/dev/input/eventN` |
 | 跳线帽常驻提示 | RS485 页、以太网页、首页均常驻「跳线帽：左 RS485 / 右 以太网」 |
 | 二进制不改名 | `.pro` 的 `TARGET` 保持 `HMI-T113S4`；安装 / U 盘升级时改名成 `QtApplication`，板端落在 **`/QtApplication`**（首选，与 `S70launcher` 第一候选一致；`[upgrade] binTarget=usrbin` 可改到 `/usr/bin`） |
 
@@ -190,7 +191,7 @@ launcher 取第一个存在的可执行文件。本板 rootfs 里只有 `/QtAppl
 | 里程碑 | 已就位 | 待接入 |
 |---|---|---|
 | M2 WiFi / ETH / ADB | WiFi 链路（驱动 + wlan0 + `wifi_daemon`）由 `/etc/init.d/S41wifi` 开机拉起，应用做 `wifi -o sta/-c/-d`、扫描用 `wpa_cli -p <socket 目录> -i wlan0`（回退 `iw`）；ETH/ADB 走 `ifconfig`/`udhcpc`/`ping`、`S50adb_start`；状态栏由 `StatusBus` 广播，`ServiceRegistry` 按各自间隔轮询（WiFi/ETH/ADB 5s） | 板端实测 |
-| M3 I2C / RS485 / GPADC | `I2cService` 只读扫描实现、`Rs485Service` QSerialPort 收发、`GpadcService` 找 eventN + QSocketNotifier + K1/K2/K3 键码映射 + 可配置动作绑定（详见 `docs/GPADC.md`） | 指定地址读寄存器、全地址扫描移入工作线程、跳线帽实测、按键动作接业务 |
+| M3 I2C / RS485 / GPADC | `I2cService` 只读扫描实现、`Rs485Service` QSerialPort 收发（两路 ttyS2 / ttyS4，方向由硬件自动收发电路控制，详见 `docs/RS485.md`）、`GpadcService` 找 eventN + QSocketNotifier + K1/K2/K3 键码映射 + 可配置动作绑定（详见 `docs/GPADC.md`） | 指定地址读寄存器、全地址扫描移入工作线程、跳线帽实测、按键动作接业务 |
 | M4 多媒体 | `MediaService` 播放/音量/错误日志、MediaPage 控件与「软解」标注 | 追加 `QT += multimediawidgets` 后把 `QVideoWidget` 绑到 `MediaService::player()` |
 | M5 CAN | CanPage 设备发现/位速率/up/loopback/cansend 命令链；内核开关说明写在页面提示 | 改 `config-5.4` 开 `CONFIG_CAN/CAN_RAW/CAN_DEV/AWLINK_SUN8I`，再 `qmake CONFIG+=hmi_can`（自动 `QT += serialbus` + `HMI_HAVE_CAN`），补 QCanBus 收发 |
 | M6 打磨 | 首页内存/负载/温度、页面 `onEnter/onLeave` 钩子、配置化字体与日志行数；网页管理已可用 | watchdog、页面按需加载、启动 <3s、网页端预览播放 |

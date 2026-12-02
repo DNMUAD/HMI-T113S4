@@ -8,8 +8,9 @@
 
 class QSerialPort;
 
-// /dev/ttyS2。半双工方向由驱动 sunxi,uart-485oe 管，应用层不切 DE/RE。
-// 注意：SDK 文档里的 /dev/ttyRS485 未经验证，板端先用 ls /dev/ttyS* + dmesg | grep ttyS 核对。
+// 板载两路 RS485：UART2 → /dev/ttyS2、UART4 → /dev/ttyS4（编号来自 dtsi 的
+// serial2/serial4 别名）。半双工方向由板上自动收发电路控制，没有 DE 控制脚，
+// 应用层只做 8N1 收发。细节见 docs/RS485.md。
 class Rs485Service : public DeviceService
 {
     Q_OBJECT

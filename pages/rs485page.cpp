@@ -17,16 +17,20 @@ Rs485Page::Rs485Page(QWidget *parent)
     , m_baud(nullptr)
     , m_sendText(nullptr)
     , m_rxView(nullptr)
+    , m_openButton(nullptr)
+    , m_closeButton(nullptr)
+    , m_sendButton(nullptr)
+    , m_open(false)
 {
 }
 
 void Rs485Page::buildContent()
 {
-    setHint(tr("跳线帽：左 RS485 / 右 以太网。半双工方向由驱动 sunxi,uart-485oe 管，应用层无需切换。"
-               " 板端请先 ls /dev/ttyS* + dmesg | grep ttyS 核对端口（文档写的 /dev/ttyRS485 本 SDK 未验证）。"));
+    // 只留操作上必须知道的一句：跳线帽决定 PE2~PE5 给 RS485 还是给以太网，
+    // 装错就一个字节都收不到。端口映射、8N1、板端排查命令见 docs/RS485.md。
+    setHint(tr("跳线帽：左 RS485 / 右 以太网。"));
 
-    // 端口 + 波特率同一行：两者成对使用，并排比上下叠更省一行的纵向空间，
-    // 800x480 上正好把「发送」按钮和接收区都留在首屏。
+    // 端口 + 波特率同一行：两者成对使用，并排比上下叠更省一行的纵向空间。
     QWidget *settingRow = new QWidget(this);
     QHBoxLayout *settingRowLayout = new QHBoxLayout(settingRow);
     settingRowLayout->setContentsMargins(0, 0, 0, 0);
@@ -35,6 +39,7 @@ void Rs485Page::buildContent()
     m_port = new QComboBox(settingRow);
     m_port->setEditable(true);
     m_port->addItems(Rs485Service::availablePorts());
+    m_port->setCurrentText(QStringLiteral("/dev/ttyS2"));
     settingRowLayout->addWidget(m_port, 2);
 
     m_baud = new QComboBox(settingRow);
@@ -44,10 +49,14 @@ void Rs485Page::buildContent()
     addWidget(settingRow);
 
     QGridLayout *grid = addGrid();
-    grid->addWidget(newButton(tr("打开串口"), [this]() {
+    m_openButton = newButton(tr("打开串口"), [this]() {
         Rs485Service::instance()->open(m_port->currentText(), m_baud->currentText().toInt());
-    }, tr("8N1，无流控"), true), 0, 0);
-    grid->addWidget(newButton(tr("关闭串口"), []() { Rs485Service::instance()->close(); }, tr("释放 /dev/ttyS2")), 0, 1);
+    }, QString(), true);
+    grid->addWidget(m_openButton, 0, 0);
+
+    m_closeButton = newButton(tr("关闭串口"), []() { Rs485Service::instance()->close(); },
+                              QString());
+    grid->addWidget(m_closeButton, 0, 1);
 
     // 发送框 + 发送按钮同一行：输入完就近点发送，也省下一行高度。
     QWidget *sendRow = new QWidget(this);
@@ -56,14 +65,14 @@ void Rs485Page::buildContent()
     sendRowLayout->setSpacing(UiMetrics::PageSpacing);
 
     m_sendText = new QLineEdit(sendRow);
-    m_sendText->setPlaceholderText(tr("发送内容（与 USB-485 对端互测，或 TX/RX 短接回环）"));
+    m_sendText->setPlaceholderText(tr("待发送文本"));
     sendRowLayout->addWidget(m_sendText, 1);
 
-    CardButton *send = newButton(tr("发送"), [this]() {
+    m_sendButton = newButton(tr("发送"), [this]() {
         Rs485Service::instance()->send(m_sendText->text().toUtf8());
     }, QString());
-    send->setMaximumWidth(110);
-    sendRowLayout->addWidget(send);
+    m_sendButton->setMaximumWidth(110);
+    sendRowLayout->addWidget(m_sendButton);
     addWidget(sendRow);
 
     m_rxView = new QPlainTextEdit(this);
@@ -73,6 +82,17 @@ void Rs485Page::buildContent()
     m_rxView->setPlaceholderText(tr("接收区"));
     addWidget(m_rxView);
 
+    // 端口或波特率改动即视为「另一条链路」，先关掉再重开，
+    // 避免界面显示 ttyS4 而实际还占着 ttyS2。
+    connect(m_port, &QComboBox::currentTextChanged, this, [this]() {
+        if (m_open)
+            Rs485Service::instance()->close();
+    });
+    connect(m_baud, &QComboBox::currentTextChanged, this, [this]() {
+        if (m_open)
+            Rs485Service::instance()->close();
+    });
+
     connect(Rs485Service::instance(), &Rs485Service::frameReceived, this,
             [this](const QByteArray &data) {
         m_rxView->appendPlainText(QString::fromUtf8(data));
@@ -80,8 +100,24 @@ void Rs485Page::buildContent()
     connect(StatusBus::instance(), &StatusBus::changed, this, [this](const DeviceStatus &status) {
         if (status.device != QStringLiteral("rs485"))
             return;
+        m_open = (status.state == DeviceReady);
+        refreshButtons();
         setStatus(tr("%1 · %2").arg(deviceStateName(status.state), status.detail));
     });
+
+    refreshButtons();
+}
+
+void Rs485Page::refreshButtons()
+{
+    // 未打开时「关闭」和「发送」没有意义；打开后「打开」再点会先关再开，
+    // 徒增一次断链，直接禁用。禁用态由 CardButton 自己降色，不需要额外交互提示。
+    if (m_openButton)
+        m_openButton->setEnabled(!m_open);
+    if (m_closeButton)
+        m_closeButton->setEnabled(m_open);
+    if (m_sendButton)
+        m_sendButton->setEnabled(m_open);
 }
 
 HMI_REGISTER_PAGE("rs485", 50, QT_TR_NOOP("RS485"), Rs485Page)
