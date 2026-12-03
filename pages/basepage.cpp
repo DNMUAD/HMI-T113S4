@@ -17,6 +17,7 @@ BasePage::BasePage(const QString &title, QWidget *parent)
     , m_hint(nullptr)
     , m_scroll(nullptr)
     , m_initialized(false)
+    , m_statusAutoHide(false)
 {
     setObjectName(QStringLiteral("basePage"));
 
@@ -117,6 +118,8 @@ void BasePage::setHint(const QString &text)
 void BasePage::setStatus(const QString &text)
 {
     m_status->setText(text);
+    m_statusHasMessage = !text.trimmed().isEmpty();
+    syncStatusVisibility();
 
     // 状态行按「说得通的最坏情况」上色，而不是一律绿色：
     //   · 明确的失败（失败 / 错误 / 拒绝 / 不存在）→ 错误红
@@ -143,6 +146,30 @@ void BasePage::setStatus(const QString &text)
     }
 
     m_status->setStyleSheet(QStringLiteral("color: %1;").arg(color));
+}
+
+void BasePage::setStatusAutoHide(bool enabled)
+{
+    m_statusAutoHide = enabled;
+    // 打开时若还没有任何消息（构造期那句默认「就绪」不算消息），
+    // 就先把状态行收起来；之后 setStatus() 一有内容它自己会浮回来。
+    syncStatusVisibility();
+}
+
+void BasePage::syncStatusVisibility()
+{
+    if (!m_status)
+        return;
+    if (!m_statusAutoHide) {
+        m_status->setMinimumHeight(UiMetrics::StatusHeight);
+        m_status->show();
+        return;
+    }
+    const bool show = m_statusHasMessage;
+    // 收起时连最小高度一起清零：只 hide() 的话布局仍按 24px 占位，
+    // 白省不出高度来。
+    m_status->setMinimumHeight(show ? UiMetrics::StatusHeight : 0);
+    m_status->setVisible(show);
 }
 
 void BasePage::addWidget(QWidget *widget)

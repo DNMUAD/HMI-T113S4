@@ -134,6 +134,10 @@
 #pageIntro   { color: #48566B; font-size: 16px; }
 #sysInfo     { color: #3C4457; font-size: 16px; background: #FFFFFF;
                border: 1px solid #DDE3EC; border-radius: 6px; padding: 9px 12px; }
+/* 总览页顶部的板端信息横条（widgets/sysinfobar.cpp 自绘文字）。
+   padding 只对 QSS 自身的背景盒生效；文字留白在控件里按同样的 12px 算，
+   改这里的内边距要同步改 sysinfobar.cpp 的 leftPad / rightPad。 */
+#sysInfoBar  { background: #FFFFFF; border: 1px solid #DDE3EC; border-radius: 6px; }
 /* 状态行是「中性信息」而不是「成功」：很多页显示的是"未连接 / 未上电 / 尚未扫描"，
    用绿色会读成"一切正常"。状态好坏由底部状态灯表达。 */
 #pageStatus  { color: #3C4457; font-size: 16px; }

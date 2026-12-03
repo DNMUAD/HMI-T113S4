@@ -3,12 +3,12 @@
 
 QT += core gui widgets multimedia network serialport
 
-# M5（CAN）打开方式：qmake CONFIG+=hmi_can
-# 需要 SDK 提供 qt5serialbus 与 libqtsocketcanbus.so；M1 不依赖它，桌面 Kit 可直接编。
-hmi_can {
-    QT += serialbus
-    DEFINES += HMI_HAVE_CAN
-}
+# CAN 不需要额外模块：services/canservice.* 直接用 PF_CAN 原始套接字 +
+# QSocketNotifier（Qt 自带），链路配置走 `ip` 命令经 ProcessRunner。
+# 曾经预留过 qmake CONFIG+=hmi_can（QT += serialbus + HMI_HAVE_CAN），已删除：
+# buildroot 的 socketcan 插件只枚举 IFF_UP 的接口，awlink0/1 开机是 DOWN 会被全滤掉，
+# 且它的 BitRateKey 分支不置 success，设位速率永远返回失败。
+# 详见 services/canservice.h 顶部与 docs/CAN.md。
 
 TEMPLATE = app
 #TARGET   = HMI-T113S4

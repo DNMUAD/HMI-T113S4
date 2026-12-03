@@ -8,7 +8,8 @@ HEADERS += \
     $$PWD/qrcodewidget.h \
     $$PWD/softkeyboard.h \
     $$PWD/navicons.h \
-    $$PWD/navitemdelegate.h
+    $$PWD/navitemdelegate.h \
+    $$PWD/sysinfobar.h
 
 SOURCES += \
     $$PWD/logpanel.cpp \
@@ -17,4 +18,5 @@ SOURCES += \
     $$PWD/qrcodewidget.cpp \
     $$PWD/softkeyboard.cpp \
     $$PWD/navicons.cpp \
-    $$PWD/navitemdelegate.cpp
+    $$PWD/navitemdelegate.cpp \
+    $$PWD/sysinfobar.cpp

@@ -21,7 +21,8 @@ HEADERS += \
     $$PWD/pagefactory.h \
     $$PWD/playerstate.h \
     $$PWD/qrcode.h \
-    $$PWD/httpserver.h
+    $$PWD/httpserver.h \
+    $$PWD/sysinfo.h
 
 SOURCES += \
     $$PWD/appsettings.cpp \
@@ -41,4 +42,5 @@ SOURCES += \
     $$PWD/pagefactory.cpp \
     $$PWD/playerstate.cpp \
     $$PWD/qrcode.cpp \
-    $$PWD/httpserver.cpp
+    $$PWD/httpserver.cpp \
+    $$PWD/sysinfo.cpp

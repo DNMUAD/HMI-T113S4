@@ -1,4 +1,5 @@
 #include "appsettings.h"
+#include "canservice.h"
 #include "commandinvoker.h"
 #include "gpadcservice.h"
 #include "logpanel.h"
@@ -242,6 +243,158 @@ int runGpadcSelfTest(MainWindow *window)
     return failures == 0 ? 0 : 6;
 }
 
+// --can-selftest：离线验证 CAN 的三段纯函数。
+//
+// 为什么值得单独一个自检：CAN 的真机验证要么有第二路 CAN 对端（不是随时都有），
+// 要么得靠回环模式（驱动侧 SELF_RCV_REQ，只有板子上才成立）。
+// 但这三件事完全可以在 PC 上回归，而且正是最容易悄悄写错、错了又不报错的地方：
+//   1) 帧 ID / 数据文本 → CanFrame —— 标准帧与扩展帧的位宽上限、
+//      四种分隔符写法、DLC 上限、非法输入的拒绝理由；
+//   2) `ip -d link show` 输出 → CanInterface —— 位速率那行只在配过之后才出现，
+//      flags 里的 LOWER_UP 不能当成 UP，berr-counter 与 state 都要抓到；
+//   3) CanFrame → cansend 文本 —— 页面上「这一帧发的是什么」要和命令行工具
+//      对得上，否则现场用 candump 对照时会怀疑发错了。
+// 下面前两段用的是板端真实输出片段（T113-S4 + sunxi-awlink，见 docs/CAN.md
+// 的上板验证一节），不是编造的样例。
+// 退出码 0 = 全部通过。
+int runCanSelfTest()
+{
+    int failures = 0;
+    const auto expect = [&failures](bool ok, const char *what) {
+        qInfo("[can] %s  %s", ok ? "OK  " : "FAIL", what);
+        if (!ok)
+            ++failures;
+    };
+
+    // ---- 1) 帧 ID 解析 ----
+    quint32 id = 0;
+    QString error;
+    expect(CanService::parseFrameId(QStringLiteral("123"), false, &id, &error) && id == 0x123,
+           "标准帧 ID 123 → 0x123");
+    expect(CanService::parseFrameId(QStringLiteral("7FF"), false, &id, &error) && id == 0x7FF,
+           "标准帧 ID 上限 7FF 可用");
+    expect(CanService::parseFrameId(QStringLiteral("0x123"), false, &id, &error) && id == 0x123,
+           "带 0x 前缀的 ID 也能解析");
+    expect(!CanService::parseFrameId(QStringLiteral("800"), false, &id, &error),
+           "标准帧 ID 800 超限被拒绝");
+    expect(error.contains(QStringLiteral("扩展帧")),
+           "超限拒绝时给出「改用扩展帧」的理由");
+    expect(CanService::parseFrameId(QStringLiteral("800"), true, &id, &error) && id == 0x800,
+           "同一 ID 按扩展帧发送时成立");
+    expect(CanService::parseFrameId(QStringLiteral("1FFFFFFF"), true, &id, &error)
+               && id == 0x1FFFFFFFU,
+           "扩展帧 ID 上限 1FFFFFFF 可用");
+    expect(!CanService::parseFrameId(QStringLiteral("20000000"), true, &id, &error),
+           "扩展帧 ID 超限被拒绝");
+    expect(!CanService::parseFrameId(QStringLiteral("XYZ"), false, &id, &error),
+           "非十六进制 ID 被拒绝");
+    expect(!CanService::parseFrameId(QString(), false, &id, &error), "空 ID 被拒绝");
+
+    // ---- 2) 数据解析（四种分隔符 + 边界）----
+    QByteArray data;
+    expect(CanService::parseFrameData(QStringLiteral("1122334455667788"), &data, &error)
+               && data.size() == 8,
+           "连续 16 位十六进制 → 8 字节");
+    expect(CanService::parseFrameData(QStringLiteral("11.22.33"), &data, &error)
+               && data == QByteArray::fromHex("112233"),
+           "can-utils 的点分隔写法");
+    expect(CanService::parseFrameData(QStringLiteral("11 22 33"), &data, &error)
+               && data == QByteArray::fromHex("112233"),
+           "candump 的空格分隔写法");
+    expect(CanService::parseFrameData(QStringLiteral("11,22,33"), &data, &error)
+               && data == QByteArray::fromHex("112233"),
+           "逗号分隔写法");
+    expect(CanService::parseFrameData(QString(), &data, &error) && data.isEmpty(),
+           "空数据是合法的 0 字节帧");
+    expect(!CanService::parseFrameData(QStringLiteral("112233445566778899"), &data, &error),
+           "超过 8 字节被拒绝");
+    expect(!CanService::parseFrameData(QStringLiteral("112"), &data, &error),
+           "奇数个十六进制位被拒绝");
+    expect(!CanService::parseFrameData(QStringLiteral("11GG"), &data, &error),
+           "非十六进制字符被拒绝");
+
+    // ---- 3) `ip -d link show` 解析 ----
+    // 板端实测形态：位速率配过（bitrate 那两行出现）+ ctrlmode + berr-counter。
+    // 缩进是 iproute2 iplink_can.c 的 "\n\t  bitrate %d sample-point %.3f"。
+    const QString configured =
+        QStringLiteral(
+            "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT\n"
+            "    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
+            "3: awlink0: <NOARP,UP,LOWER_UP> mtu 16 qdisc pfifo_fast state UNKNOWN mode DEFAULT\n"
+            "    link/can 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
+            "    can <BERR-REPORTING> state ERROR-ACTIVE (berr-counter tx 0 rx 0)\n"
+            "    \t  bitrate 500000 sample-point 0.875\n"
+            "    \t  tq 83 prop-seg 6 phase-seg1 7 phase-seg2 3 sjw 1\n"
+            "    \t  sunxi-awlink: tseg1 1..16 tseg2 2..8 sjw 1..4 brp 2..1024 brp-inc 1\n"
+            "4: awlink1: <NOARP,UP,LOWER_UP> mtu 16 qdisc pfifo_fast state UNKNOWN mode DEFAULT\n"
+            "    link/can 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
+            "    can <LOOPBACK,BERR-REPORTING> state ERROR-WARNING (berr-counter tx 3 rx 9)\n"
+            "    \t  bitrate 250000 sample-point 0.875\n");
+
+    const CanInterface a0 = CanService::parseLinkDetail(QStringLiteral("awlink0"), configured);
+    qInfo("[can] awlink0 → %s", qPrintable(a0.summary()));
+    expect(a0.isValid(), "awlink0 能被切段切出来");
+    expect(a0.up, "awlink0 的 UP 位为真");
+    expect(a0.bitrate == 500000, "awlink0 位速率 500000");
+    expect(!a0.loopback, "awlink0 不是回环（ctrlmode 里没有 LOOPBACK）");
+    expect(a0.state == QStringLiteral("ERROR-ACTIVE"), "awlink0 状态 ERROR-ACTIVE");
+
+    const CanInterface a1 = CanService::parseLinkDetail(QStringLiteral("awlink1"), configured);
+    qInfo("[can] awlink1 → %s", qPrintable(a1.summary()));
+    expect(a1.bitrate == 250000, "awlink1 位速率与 awlink0 互不串台（250000）");
+    expect(a1.loopback, "awlink1 的 LOOPBACK 被识别");
+    expect(a1.state == QStringLiteral("ERROR-WARNING"), "awlink1 状态 ERROR-WARNING");
+    expect(a1.txErrorCounter == 3 && a1.rxErrorCounter == 9,
+           "awlink1 的 berr-counter tx3 rx9 被解析");
+
+    // 还没配位速率：整段没有 bitrate 行（内核 can_fill_info 只在 bitrate 非 0 时才填），
+    // 同时接口是 DOWN —— 这正是板子刚开机、什么都没设时的真实形态。
+    // 两个坑都在这里：bitrate 必须显示成「未设」而不是 0；
+    // DOWN 的接口不能被 LOWER_UP 骗成 UP（实际上没 LOWER_UP，但要确认按逗号切分）。
+    const QString unconfigured =
+        QStringLiteral(
+            "3: awlink0: <NOARP> mtu 16 qdisc noop state DOWN mode DEFAULT group default qlen 10\n"
+            "    link/can 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"
+            "    can <BERR-REPORTING> state STOPPED (berr-counter tx 0 rx 0)\n");
+    const CanInterface fresh = CanService::parseLinkDetail(QStringLiteral("awlink0"), unconfigured);
+    expect(fresh.isValid() && !fresh.up, "未配置的 awlink0 是 DOWN");
+    expect(fresh.bitrate == 0, "未配置时位速率解析为 0（页面据此说「未设位速率」）");
+    expect(!fresh.loopback, "未配置时不带回环");
+
+    // 名字不在输出里（驱动没加载）：只留名字、其余默认，不能假装读到了什么
+    const CanInterface absent = CanService::parseLinkDetail(QStringLiteral("can9"), configured);
+    expect(!absent.up && absent.bitrate == 0, "不存在的接口不产生假的读数");
+
+    // ---- 4) CanFrame 文本化（要与 cansend / candump 对得上）----
+    const CanFrame std8(0x123, false, QByteArray::fromHex("1122334455667788"));
+    expect(std8.idText() == QStringLiteral("123"), "标准帧 ID 显示 3 位十六进制");
+    expect(std8.dataText() == QStringLiteral("11 22 33 44 55 66 77 88"),
+           "数据按空格分组显示");
+    expect(std8.toCanSendText() == QStringLiteral("123#1122334455667788"),
+           "cansend 文本与 can-utils 一致（标准帧）");
+
+    const CanFrame ext(0x18FEF100, true, QByteArray::fromHex("22"));
+    expect(ext.idText() == QStringLiteral("18FEF100"), "扩展帧 ID 显示 8 位十六进制");
+    expect(ext.toCanSendText() == QStringLiteral("18FEF100#22"), "cansend 文本（扩展帧）");
+
+    const CanFrame rtr(0x321, false, QByteArray(), true);
+    expect(rtr.toCanSendText() == QStringLiteral("321#R"), "远程帧用 #R 表示");
+    expect(rtr.dataText().isEmpty(), "远程帧没有数据段");
+    expect(rtr.isValid(), "远程帧本身合法");
+
+    expect(!CanFrame(0x800, false, QByteArray()).isValid(), "标准帧 ID 超限的帧非法");
+    expect(!CanFrame(0x1, false, QByteArray(9, '\0')).isValid(), "9 字节的帧非法");
+    expect(CanFrame(0x1, false, QByteArray(8, '\0')).isValid(), "8 字节的帧合法");
+
+    // ---- 5) 位速率候选表 ----
+    const QStringList rates = CanService::bitRates();
+    expect(rates.contains(QStringLiteral("500000")),
+           "位速率候选含文章验证过的 500000");
+
+    qInfo("[can] 自检结束，失败 %d 项", failures);
+    return failures == 0 ? 0 : 7;
+}
+
 void hmiMessageHandler(QtMsgType type, const QMessageLogContext &, const QString &msg)
 {
     const QByteArray line = msg.toLocal8Bit();
@@ -273,7 +426,7 @@ int main(int argc, char *argv[])
     // 字号统一改用像素（见 UiMetrics），不再受 DPI 影响。
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("HMI-T113S4"));
-    app.setApplicationVersion(QStringLiteral("1.7.1"));
+    app.setApplicationVersion(QStringLiteral("1.8.0"));
     app.setOrganizationName(QStringLiteral("DNMUAD"));
 
     qInstallMessageHandler(hmiMessageHandler);
@@ -368,6 +521,10 @@ int main(int argc, char *argv[])
     // GPADC 链路自检：按键 → 动作 → 切页。主窗口必须已建好（页面注册了动作）
     if (args.contains(QStringLiteral("--gpadc-selftest")))
         return runGpadcSelfTest(&w);
+
+    // CAN 离线自检：帧解析 / ip 输出解析 / cansend 文本，不需要板子和第二路对端
+    if (args.contains(QStringLiteral("--can-selftest")))
+        return runCanSelfTest();
 
     const int pageArg = args.indexOf(QStringLiteral("--page"));
     if (pageArg > 0 && pageArg + 1 < args.size())

@@ -346,8 +346,8 @@ def main():
         err('总览页应唯一且 order=0（它必须是 QStackedWidget 第 0 页）')
 
     svc = [f for f in os.listdir(abspath('services')) if f.endswith('service.h')]
-    if len(svc) != 11:
-        warn('services/ 业务服务数 = %d（预期 11 个：9 个设备服务 + 文件后端 + 网页服务）' % len(svc))
+    if len(svc) != 12:
+        warn('services/ 业务服务数 = %d（预期 12 个：10 个设备服务 + 文件后端 + 网页服务）' % len(svc))
     for fn in sorted(os.listdir(abspath('services'))):
         if not fn.endswith('service.cpp') or fn == 'fileservice.cpp':
             continue                      # fileservice 是纯文件后端，不对外发布设备状态
