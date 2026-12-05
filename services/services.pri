@@ -11,6 +11,8 @@ HEADERS += \
     $$PWD/adbservice.h \
     $$PWD/i2cservice.h \
     $$PWD/rs485service.h \
+    $$PWD/canframe.h \
+    $$PWD/canworker.h \
     $$PWD/canservice.h \
     $$PWD/gpadcservice.h \
     $$PWD/mediaservice.h \
@@ -30,6 +32,7 @@ SOURCES += \
     $$PWD/adbservice.cpp \
     $$PWD/i2cservice.cpp \
     $$PWD/rs485service.cpp \
+    $$PWD/canworker.cpp \
     $$PWD/canservice.cpp \
     $$PWD/gpadcservice.cpp \
     $$PWD/mediaservice.cpp \

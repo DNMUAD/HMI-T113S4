@@ -1,42 +1,16 @@
 #ifndef CANSERVICE_H
 #define CANSERVICE_H
 
+#include "canframe.h"
 #include "deviceservice.h"
 
-#include <QByteArray>
+#include <QHash>
 #include <QList>
-#include <QMetaType>
 #include <QString>
 #include <QStringList>
 
-class QSocketNotifier;
-class QTimer;
-
-// ── CAN 帧值对象 ────────────────────────────────────────────────
-//
-// 与 core/btdevice.h 同一个角色：观察者链上流动的「事件对象」。
-// 这里留在 services/ 而不是提到 core/，因为只有 CanService 与 CanPage 用它，
-// models/ 不参与；等以后有第二层要共用再往上提。
-struct CanFrame
-{
-    quint32    id;          // 11 位标准帧 或 29 位扩展帧，都不带标志位
-    bool       extended;    // true = 扩展帧（29 位 ID）
-    bool       remote;      // true = 远程请求帧（RTR），data 恒为空
-    QByteArray data;        // 0–8 字节
-
-    CanFrame();
-    CanFrame(quint32 frameId, bool isExtended, const QByteArray &payload,
-             bool isRemote = false);
-
-    int     dlc() const;            // data.size()，CAN2.0 上限 8
-    bool    isValid() const;        // ID 落在对应位宽内、数据 ≤8
-    QString idText() const;         // "123" / "18FEF100"（大写十六进制，不带 0x）
-    QString dataText() const;       // "11 22 33"，远程帧返回空串
-
-    // 与 can-utils 的 cansend 语法对齐："123#1122334455" / "18FEF100#22"
-    // 远程帧用 "123#R"（candump 也用 R 表示），便于和板端命令行工具对照。
-    QString toCanSendText() const;
-};
+class CanWorker;
+class QThread;
 
 // 一路 CAN 接口的运行时快照。字段全部来自 sysfs 与 `ip -d link show`，
 // 不缓存内核内部状态，所以刷新一次就是一次真实读数。
@@ -73,9 +47,21 @@ struct CanInterface
 //     上层只能拿到一句「Cannot apply parameter」；
 //   · 位速率必须在接口 UP **之前**设，`ip link` 的语义也是这样
 //     （net/can/dev.c:937 的 `if (dev->flags & IFF_UP) return -EBUSY;`）。
-// 所以这里直接用 PF_CAN 原始套接字 + QSocketNotifier：零额外运行期依赖，
-// 枚举不看 UP 状态，收发完全由自己掌控。链路配置（位速率 / UP / 回环）
-// 仍然走 `ip` 命令 —— 那是 rtnl 操作，应用层不该自己拼 netlink。
+// 所以这里直接用 PF_CAN 原始套接字：零额外运行期依赖，枚举不看 UP 状态，
+// 收发完全由自己掌控。链路配置（位速率 / UP / 回环）仍然走 `ip` 命令
+// —— 那是 rtnl 操作，应用层不该自己拼 netlink。
+//
+// ── 线程模型（见 canworker.h 顶部的理由）────────────────────────
+//
+//   本类（GUI 线程）          工作线程
+//   ├─ 枚举 / ip 命令 / 状态   CanWorker
+//   ├─ 页面 API 门面          ├─ socket fd 的全部读写
+//   └─ 转发信号为状态          ├─ QSocketNotifier + QTimer
+//                              └─ 发送 / 周期发送
+//
+// 本类**不持有 fd**，也不做任何可能阻塞的系统调用。open()/sendFrame()
+// 只负责投递请求，结果通过信号回来。这样即使总线满载或 TX 队列堵住，
+// GUI 依然不卡。
 //
 // 硬件要点（原理图 RS485&CAN.pdf，详见 docs/CAN.md）：
 //   · 收发器 U14 / U9 = TJA1044GTK/3Z，STB 经 R121/R120 4.7K 接地 = 正常模式，
@@ -109,6 +95,20 @@ public:
     QStringList         interfaceNames() const;
     QString             currentInterface() const;
 
+    // 指定「当前正在看/配的是哪一路」。页面切换接口下拉框时调它。
+    //
+    // 没有这一步时，服务只能靠 open() 知道接口 —— 而「选好接口、点应用配置、
+    // 还没打开套接字」是首次使用最常见的顺序，此时服务分的接口仍是空的，
+    // 刷新就退回列表第一个（awlink0），状态行报「awlink0 尚未设置位速率」，
+    // 看起来像配错对象或配置失败。见 canservice.cpp 的 onDetailFinished。
+    void selectInterface(const QString &name);
+
+    // 某一路接口的最近一次读数（位速率 / 回环 / UP / 状态）。
+    // 按接口名各存一份 —— 两路 CAN 是独立的两条链路，位速率和回环可以不同，
+    // 页面上切换接口时显示的就该是那一路自己的值，而不是上次刷到的那路。
+    // 名字不在表里时返回 isValid()==false 的空快照。
+    CanInterface interfaceInfo(const QString &name) const;
+
     // `ip -d link show dev <if>` 输出 → 快照。抽成 static 是为了能离线自检：
     // 板端实测片段的解析规则必须可回归，不能只靠上板肉眼看。
     static CanInterface parseLinkDetail(const QString &name, const QString &ipOutput);
@@ -116,17 +116,39 @@ public:
     // ---- 链路配置（走 CommandInvoker 的组合命令，失败即中断）----
     // 顺序固定：down → type can bitrate <n> [loopback on|off] → up。
     // 位速率在 UP 状态下改不了（内核直接 -EBUSY），所以必须先 down。
+    //
+    // name 就是这次操作的对象，整条序列只碰它，**不会顺带动另一路**。
+    // 配置期间 m_configIface 记住它，状态行显示的也是它 —— 两处必须是同一个
+    // 接口，否则会出现「配 awlink1、状态行报 awlink0」这种误导。
     void applyConfig(const QString &name, int bitrate, bool loopback);
     void setLinkUp(const QString &name, bool up);
 
+    // 最近一次 applyConfig 的目标接口名（空 = 还没配过）。
+    // 用来让刷新循环与状态行看对接口，不受 open() 影响。
+    QString configInterface() const;
+
+    // ---- 过滤器（页面上「只收哪些帧」）----
+    //
+    // 下发给工作线程后立即对已打开的 socket 生效；未打开则记下来等 open 一起用。
+    // 空列表 = 全收。规则语义见 canframe.h / canworker.h 里的说明。
+    void setFilters(const QList<CanFilterRule> &filters);
+    QList<CanFilterRule> filters() const;
+
     // ---- 收发 ----
-    bool open(const QString &name);
+    //
+    // open() 是**异步**的：socket/bind/setsockopt 全在工作线程执行，
+    // 结果由 opened 信号带回。返回值只表示「请求已提交」，不代表已打开。
+    // 需要「是否已打开」请读 isOpen()（由 worker 的 opened 信号维护）
+    // 或订阅 StatusBus 的 can 状态。
+    void open(const QString &name);
     void close();
     bool isOpen() const;
 
-    bool sendFrame(const CanFrame &frame);
+    // 发帧同样异步：只投递请求，真正的 write() 在工作线程。
+    // 失败通过日志与 sendFailed 信号上报，不占用调用方。
+    void sendFrame(const CanFrame &frame);
 
-    // 周期发送：定时器在服务里，页面不参与，避免切页后还在发。
+    // 周期发送：定时器在工作线程里，页面不参与，避免切页后还在发。
     void startPeriodic(int intervalMs, const CanFrame &frame);
     void stopPeriodic();
     bool isPeriodicRunning() const;
@@ -135,39 +157,70 @@ public:
     int  txCount() const;
     void resetCounters();
 
+    // 工作线程句柄，仅供自检/诊断使用（--can-selftest 要证明 fd 的宿主
+    // 确实不是 GUI 线程）。业务代码不需要它。
+    QThread *workerThread() const;
+
     void refresh() override;
 
 signals:
     void frameReceived(const CanFrame &frame);
     void frameSent(const CanFrame &frame);
+    void sendFailed(const QString &reason);
+    void opened(const QString &iface, bool ok, const QString &error);
     void periodicChanged(bool running);
     void interfacesChanged(const QList<CanInterface> &interfaces);
 
+    // GUI → 工作线程的请求（跨线程自动排队；不要在外部 emit 这些）
+    void requestOpen(const QString &iface, const QList<CanFilterRule> &filters);
+    void requestClose();
+    void requestSetFilters(const QList<CanFilterRule> &filters);
+    void requestSend(const CanFrame &frame);
+    void requestStartPeriodic(int intervalMs, const CanFrame &frame);
+    void requestStopPeriodic();
+    void requestResetCounters();
+    void requestShutdown();
+
 private slots:
-    void onReadable();
     void onDetailFinished(int jobId, int exitCode, int exitStatus, const QString &output);
     void onConfigFinished(const QString &description, bool ok, const QString &summary);
-    void onPeriodicTick();
+    void onWorkerOpened(const QString &iface, bool ok, const QString &error);
+    void onWorkerClosed(const QString &iface);
+    void onWorkerCounters(int rx, int tx);
+    void onWorkerLog(const QString &text, int level);
 
 private:
     explicit CanService(QObject *parent = nullptr);
     ~CanService() override;
 
+    void startWorker();
     QString publishDetail() const;
 
-    int              m_fd;
-    QSocketNotifier *m_notifier;
-    QString          m_iface;           // 当前打开的接口（未打开时是「上次用的」）
-    QTimer          *m_periodic;
-    CanFrame         m_periodicFrame;
-    int              m_detailJob;
-    bool             m_configPending;   // 已排入 CommandInvoker、结果还没回
-    int              m_rxCount;
-    int              m_txCount;
-    CanInterface     m_lastInfo;        // 选中接口的最近一次读数（位速率/回环/状态）
+    QThread    *m_thread;
+    CanWorker  *m_worker;
+
+    QString     m_iface;            // 当前（或上次）用的接口
+    QList<CanFilterRule> m_filters;
+    bool        m_open;             // 由 worker 的 opened/closed 信号维护
+    bool        m_periodic;
+    int         m_rxCount;          // 由 worker 推上来，GUI 只读
+    int         m_txCount;
+    int         m_detailJob;
+    bool        m_configPending;    // 已排入 CommandInvoker、结果还没回
+    int         m_configBitrate;    // 本次配置期望的位速率（回读校验用）
+    bool        m_configLoopback;   // 本次配置期望的回环态
+    // 待回读校验标记：配置命令跑完后 refresh() 是异步的，期望值与内核读数
+    // 要等下一次 `ip -d link` 回来才能比，所以这个标记跨两步存活。
+    bool        m_configVerify;
+    QString     m_configIface;      // 最近一次 applyConfig 的目标（空 = 未配置过）
+    CanInterface m_lastInfo;        // 「当前关注」那一路的最近一次读数
+    // 每一路各自的最近一次读数（键 = 接口名）。m_lastInfo 是它的一个视图，
+    // 避免「切到 awlink1 后看到 awlink0 的位速率」。
+    QHash<QString, CanInterface> m_infos;
 };
 
-Q_DECLARE_METATYPE(CanFrame)
 Q_DECLARE_METATYPE(CanInterface)
+
+// CanFrame / CanFilterRule 与其容器由 canframe.h 注册
 
 #endif // CANSERVICE_H

@@ -12,16 +12,30 @@
 ## 一、分层与职责
 
 ```
-pages/canpage.*        界面：选接口 / 位速率 / 帧 ID 与数据 / 收发显示
+pages/canpage.*          界面：接口 / 位速率 / 过滤器 / 帧 / 收发显示
         ↓ 只调方法、只连信号
-services/canservice.*  PF_CAN 原始套接字收发 + `ip` 命令配链路 + 状态上报
+services/canservice.*    GUI 线程门面：枚举接口、跑 ip 命令、汇总状态
+        ↓ 信号（跨线程排队）
+services/canworker.*     工作线程：socket fd 的全部读写、收 / 发 / 周期发送
         ↓ 内核 CAN 子系统（drivers/net/can/）
 /sys/class/net/awlink0、awlink1
+services/canframe.h      值对象：CanFrame / CanFilterRule（两个线程共用）
 ```
 
 应用层**不碰 netlink**。链路配置（位速率 / UP / 回环）是 rtnl 操作，
 一律交给 `ip` 命令经 `ProcessRunner` 执行 —— 和以太网页的做法一致；
 收发是纯 socket 读写，自己持套接字，不经任何第三方库。
+
+**为什么收发放到工作线程**：`write()` 不是无阻塞的。sunxi-awlink 的
+`ndo_start_xmit` 里有 200 次 `udelay(50)` 的轮询等 TBUF 就绪
+（`sunxi_awlink.c:277-293`），最长约 10ms 卡住调用线程；TX 队列满时内核
+还会再排队。留在 GUI 线程，连发几帧就是肉眼可见的顿挫。
+按 qt-general-dev 的「业务不能卡界面」，fd 的整个生命周期（建、读、写、关）
+都收在 `CanWorker` 那条线程里 —— 谁创建谁使用，不需要锁。
+
+`--can-selftest` 对此有可回归断言：`open()` / `sendFrame()` / `setFilters()`
+从 GUI 线程返回必须 <10ms（实测 173µs / 0µs / 4µs），且 worker 所在线程
+必须不等于 GUI 线程。
 
 ---
 
@@ -136,11 +150,378 @@ SoC 原生 CAN 控制器，不是 SPI 转 CAN 的桥片。
 **结论：不要为了 CAN 去改 `ctp@14`。** 关掉它既不能修好 CAN（CAN 不需要 Linux 让脚），
 也没有必要。
 
+### 关键：`ip link set awlink0 up` 会当场抢走触摸，而且**不可逆**
+
+这是容易忽略的一条，也是在板子上实测到的现象：
+「awlink0 一 up，触摸失效，CAN0 却也不通」。
+
+**为什么 up 就会抢脚**：`sunxi_awlink_open()`（`sunxi_awlink.c:565`）在
+`ndo_open` 里**无条件**调用
+
+```c
+awlink_asm_fun0(priv->num, priv->awlink_pin);   /* :588 */
+awlink_asm_fun1(priv->num);
+awlink_asm_fun2(priv->num);
+```
+
+这三个都走 `__arm_smccc_smc`，由**固件**去把 PB2–PB5 配成 CAN 功能。
+驱动侧不看 J14 在哪个位置，也无法判断用户到底要不要触摸 —— 只要你把接口
+拉起来，固件就把脚切过去。触摸驱动的 `irq` 从此收不到边沿，触摸表现为失效。
+
+**为什么 CAN0 照样不通**：J14 若仍短接在触摸一侧（1–2 / 4–5），
+PB2/PB3 在**物理上**连的是触摸的 `CTP RST` / `CTP INT`，不是 CAN 收发器。
+于是 pinmux 切到 CAN、线却还接着触摸控制器 —— 两头落空。
+
+**为什么 down 回来也没用**：`sunxi_awlink_stop()`（`:224`）只做两件事 ——
+进复位模式、`writel(0, ...INTEN...)` 关中断，**没有任何 pinmux 逆操作**。
+引脚是 `ndo_open` 里经 SMC 配的，关闭路径里没有对应的「还回去」调用。
+（`awlink_asm_fun3` / `fun4` 在头文件里声明了，但 `sunxi_awlink.c` **从未调用**，
+推测本来是留给固件恢复用的，现在没接上。）
+
+**所以：awlink0 一旦启动过，PB2/PB3 就停在 CAN 模式，触摸不会因为
+`ip link set awlink0 down` 而恢复，只能重启板子。** 界面上「关闭」按钮
+只关套接字，同样不碰 pinmux —— tooltip 里写了这一句，避免有人以为点了就能救回触摸。
+
+**操作建议**：J14 走触摸就只用 CAN1，页面里也不要选 awlink0。
+选到 awlink0 时页面提示条会变成警告色文案，就是在拦这件事。
+
 > 一处**未验证**的边界（管理员提的，没有板端佐证）：`awlink_asm_probe` 通过 SMC 拿到的
 > IRQ 号是运行时取的，看不到具体值。若那个号恰好落在 PB3 对应的 GPIO-B 中断上，
 > 触摸驱动在 `late_initcall` 里 `request_irq` 时可能拿到 `-EBUSY`。
 > 要确认只能上板看 `cat /proc/interrupts | grep -iE "awlink|gt9xx|goodix"`
 > 与 `dmesg | grep -iE "wakeup gpio_request|GTP"`。
+
+---
+
+## 三·五、CAN 基础速览（给第一次接触的人）
+
+### 一帧长什么样
+
+| 字段 | 含义 |
+|---|---|
+| **ID** | 11 位（标准帧）或 29 位（扩展帧）。**不是地址**，是「这条消息叫什么」 |
+| **DLC** | 数据长度，0~8 字节（CAN 2.0 的上限） |
+| **数据** | 0~8 字节，纯字节流，含义由上层协议（CANopen / J1939 / 自有）定义 |
+| RTR | 标记这是「远程请求帧」，见下 |
+| CRC / ACK | 硬件自动生成与校验，应用层不用管 |
+
+所以本模块页面上要填的就是 **ID + 数据**，其余都是驱动与控制器的事。
+
+### ID 不是地址，是「消息名 + 优先级」
+
+这是 CAN 和以太网最根本的区别：
+
+- **没有源地址、没有目的地址**。发出去的帧，总线上所有节点都能收到（广播）。
+- **ID 同时承担两件事**：标识「这是什么消息」，以及决定**仲裁优先级**。
+  ID 数值越小优先级越高。两个节点同时开口时，ID 小的那个赢，另一个自动退让重发。
+  这就是 CAN 不需要冲突检测、却能确定性地仲裁的原因。
+- 因此「发给谁」这件事，CAN 本身不提供。要么所有节点都收、各自按 ID 判断要不要理会，
+  要么在上层协议的 8 字节里自己编地址。
+
+### 标准帧 vs 扩展帧
+
+| | 标准帧（CAN 2.0A） | 扩展帧（CAN 2.0B） |
+|---|---|---|
+| ID 位宽 | 11 位 | 29 位 |
+| 范围 | `0x000`~`0x7FF` | `0x00000000`~`0x1FFFFFFF` |
+| 显示习惯（candump） | `123` | `18FEF100` |
+
+两者可以在同一条总线上共存，靠 ID 里的一个标志位区分。
+**它们共用同一个接收队列**，所以过滤器必须指明按哪种位宽比对
+（见下一节 `CAN_EFF_FLAG` 的说明）。
+
+### RTR：远程请求帧
+
+同一个 ID 有**两种**帧：
+
+- **数据帧**：本节点把 0~8 字节发出去。绝大多数场景都是这个。
+- **远程请求帧**（RTR, Remote Transmission Request）：**不带数据**，
+  相当于在总线上问「这个 ID 的数据谁有？请发一下」。持有该数据的节点据此回复一个
+  同 ID 的数据帧。
+
+页面上那个 `RTR` 勾选框就是发这种帧。它是个**老式设计**，问题在于：
+
+- 没有寻址能力，多个节点持有同一 ID 时会同时应答，撞在一起；
+- 请求-响应的时序由人保证，容易和周期广播打架。
+
+现代 CAN 应用（CANopen、J1939 等）基本改用**周期广播**——发送方按固定周期
+无条件发，接收方超时未收到就报错。所以这个勾选框**平时不用勾**，
+勾了也只是发一个 DLC 表示请求长度、但没有数据段的帧。
+
+勾上后数据输入框会被禁用，因为远程帧本来就没有数据段。
+
+### 回环（loopback）是干什么的
+
+没有第二个 CAN 节点时，怎么验证自己的收发链路是通的？用回环：
+
+驱动把发出的帧**在控制器内部直接送进接收路径**（awlink 是写 `SELF_RCV_REQ`
+而不是 `TRANS_REQ`，`sunxi_awlink.c:318-320`），帧不真的上总线。
+所以只有你自己能收到，别人收不到。
+
+判据很简单：勾回环 → 发送 → 接收区出现自己发的那一帧 = 链路通了。
+这是不接任何线就能做的自检。
+
+### 位速率为什么必须所有节点一致
+
+CAN 没有独立的时钟线，靠**所有节点用同一个位速率**来对齐采样点。
+两边不一致时，接收方会在错误的时刻采样，表现是：
+
+- 帧一条都收不到；
+- 或 `ip -d link show` 里 `berr-counter tx` 飞快增长；
+- 或驱动报一堆 `格式错误 / 填充错误`（见本模块日志里的错误帧翻译）。
+
+这不是「配错了会报错」，而是**静默不通**——所以排查「收不到」时，
+位速率是第一个要核对的。
+
+---
+
+## 三·六、过滤器（CAN 最需要先理解的一件事）
+
+### 为什么 CAN 需要过滤器
+
+CAN 是**广播总线**：没有目的地地址，也没有握手。总线上任何一个节点发出的帧，
+**所有节点都能收到**。以太网靠 MAC 地址决定「这帧是不是给我的」，CAN 没有这层。
+
+于是「我只关心里面一部分帧」这件事，只能由接收方自己筛 —— 这就是过滤器。
+
+### 判定式只有一个
+
+```
+(收到的 ID & mask) == (规则 ID & mask)      ← 成立才算命中
+```
+
+`mask`（掩码）里某一位写 **1** 表示「这一位要严格相等」，写 **0** 表示「这一位我不在乎」。
+同一套机制既能做精确匹配，也能做分组匹配：
+
+| 想做的事 | 规则 | 含义 |
+|---|---|---|
+| 只收 0x123 这一帧 | `id=0x123  mask=0x7FF` | 11 位全比 |
+| 收 0x100~0x1FF 这一组 | `id=0x100  mask=0x700` | 高 3 位比，低 8 位随意 |
+| 全部接收 | `id=0      mask=0` | 一位都不比 → 恒成立 |
+
+这就是 CAN 里常说的**验收滤波**。它替代了「给每个节点分配地址」的做法，
+靠 ID 的位段划分来实现「谁能收到什么」。代价是：同一 ID 的帧无法只发给某一个节点，
+想做点对点必须靠上层协议自己编地址。
+
+### 真正的价值在内核里完成
+
+不命中的帧**在内核收到时就丢掉**，不会拷进你的 socket 缓冲区、不会唤醒你的读循环。
+总线满载时这一点是决定性的：250kbps 上大约每秒 2000 帧，如果每帧都要
+「进用户态 → 判断 → 丢弃」，CPU 会被白白吃掉一大块。
+
+### 标准帧 / 扩展帧不能混着比
+
+标准帧 ID 11 位，扩展帧 29 位，**两者共用同一个接收队列**。所以过滤器必须
+明确帧格式，否则判据会错：
+
+- 过滤扩展帧时，`can_id` 与 `can_mask` 都要把最高位 `CAN_EFF_FLAG`(0x80000000) 置上，
+  否则内核按 11 位去比，扩展帧永远不命中；
+- 只想收标准帧，就把 mask 的 `CAN_EFF_FLAG` 位置 1、id 的该位清 0。
+
+`CanFilterRule` 用 `extended` 字段把这层细节挡在调用方之外，
+`applyFilters()` 里统一处理（见 `canworker.cpp`）。
+
+### 多条规则之间是「或」
+
+`setsockopt(SOL_CAN_RAW, CAN_RAW_FILTER, ...)` 可以一次传一个 `struct can_filter`
+数组（上限 512 条，`CAN_RAW_FILTER_MAX`），**任一条命中就收**。
+内核实现是把每条规则各注册一次接收回调（`raw_enable_filters` → `can_rx_register`）。
+
+清空过滤器要传 `nullptr/0`（本模块的做法），不要传一对 `{0,0}`：
+后者虽然等价于「全收」，但语义上仍是「挂了一条规则」，排查时容易看错。
+
+### 踩过的坑：「全收」不能传 nullptr/0
+
+这是本模块真实发生过、并导致「打开了接口却一帧都收不到」的 bug，记清楚：
+
+```cpp
+// ❌ 错的：以为是「复位成不限制」
+setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FILTER, nullptr, 0);
+
+// ✅ 对的：下发一条 mask=0 的规则
+struct can_filter all = { 0, 0 };
+setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FILTER, &all, sizeof(all));
+```
+
+原因在 `net/can/raw.c` 的 `CAN_RAW_FILTER` 分支：
+
+```c
+count = optlen / sizeof(struct can_filter);     // optlen=0 → count=0
+if (ro->bound) {
+    raw_enable_filters(..., filter, count);     // count=0 → 空循环，不注册任何东西
+    raw_disable_filters(..., ro->filter, ro->count);  // 却把原有规则全注销
+}
+ro->filter = filter;  ro->count = count;        // → NULL / 0
+```
+
+净效果是 socket 上**一条接收规则都不剩**，`raw_rcv()` 再也不会被调用。
+而 `setsockopt` 返回 0、内核不打任何日志、应用层看不到任何异常 ——
+表现就是「接口打开了、发送也成功、接收区永远是空的」。
+
+正确的一条 `{0,0}` 会在 `can_rcv_list_find()` 里走
+`if (!(*mask)) return &dev_rcv_lists->rx[RX_ALL];`，进 RX_ALL 队列，
+接收时不做任何 ID 判断。内核 `raw_init()` 给的默认过滤器也正是这一条
+（`raw.c:321` 的 `dfilter.can_mask = MASK_ALL`，而 `raw.c:65` 是 `#define MASK_ALL 0`）。
+
+**同类错误的判据**：任何「用空参数表达某个含义」的 setsockopt/ioctl 都要查内核源码
+确认净效果，因为「没报错」不等于「按你想的做了」。
+
+### 「接口就绪」和「套接字已打开」是两件事
+
+这是最容易混淆、也最容易写出回归的一处，所以单独说清：
+
+| | 接口 UP | 套接字已打开 |
+|---|---|---|
+| 由谁完成 | `ip link set <if> up`（rtnl） | `socket(PF_CAN)` + `bind()` |
+| 谁做 | `CanService::applyConfig()` | `CanService::open()` → `CanWorker` |
+| 含义 | 内核开始处理这条 CAN 链路的总线电平 | **本程序**才能收到帧、发出帧 |
+| 收得到帧吗 | 收不到（没人订阅） | 能 |
+
+**两者没有先后强依赖，但缺后者一定用不了。** 位速率必须在内核 UP 之前设好，
+所以 `applyConfig` 的序列是 `down → type can bitrate <n> → up`；而 socket
+可以在接口 UP 之后任何时候建。
+
+历史 bug（用户实测）：
+
+> 点「应用配置」→ 接口自动启动了、看着一切正常 → 点「发送一帧」
+> → 提示「CAN 未打开，发送取消」。必须点「关闭」再点「打开接口」才行。
+
+根因是**两个概念被同一个状态码顶替**：
+
+- 配置完成时发的是 `m_lastInfo.up ? DeviceReady : DeviceOff`；
+- 页面又用 `m_open = (status.state == DeviceReady)` 反推「能发送」。
+
+于是接口 UP → 状态变 `DeviceReady` → 发送按钮亮起 → 按下去被
+`CanService::sendFrame()` 里的 `if (!m_open)` 拦掉（`m_open` 只在
+`onWorkerOpened()` 里才置真，此时 worker 压根没建 socket）。
+
+两处一起改掉：
+
+1. **状态码不再冒充**：配置完成后不推断「已打开」，而是顺手调用
+   `open()`，让状态完全由套接字的真实结果决定
+   （`open` → `DeviceBusy`，worker 回来 → `DeviceReady` 或 `DeviceError`）。
+   这样「应用配置」这一个动作就达到「配好即可用」。
+   若位速率对上了但接口没起来，则明确报错，不去 bind 一个收不到帧的 DOWN 接口；
+2. **页面不再反推**：`m_open = CanService::instance()->isOpen()`，
+   「能不能发送」只认服务自己的 `isOpen()`，不认任何状态码。
+
+> 这条不变量已固化成断言：往 `StatusBus` 投一个 `DeviceReady` 而服务并未
+> 打开时，发送按钮**必须**保持禁用。
+
+### 两路接口是独立配置的（选哪路就只动哪路）
+
+页面上「接口 / 位速率 / 回环 / 应用配置」这一行是**一组**：下拉框选中谁，
+这条 `down → type can bitrate → up` 序列就只作用于谁，绝不顺带碰另一路。
+
+这一点在 AWLINK 上不是体验问题而是硬约束 —— 见上一节：
+awlink0 一旦 UP 就会抢走触摸的 PB2/PB3 且不可逆。所以「应用 awlink1 时
+顺手把 awlink0 也配一下」这种实现是绝对不能有的。
+
+历史 bug（用户首次上板报到）：
+
+> 选 awlink1 → 点「应用配置」→ 状态栏提示「**awlink0** 尚未设置位速率」，
+> 配置看起来没生效。
+
+根因两层，都不是 `ip` 命令拼错：
+
+1. `CanService::applyConfig()` 收到了 `name` 参数，但**从没存下来**。
+   状态行用的 `m_iface` 只在 `open()` 里才被赋值 —— 而
+   「选接口 → 点应用配置 → 还没打开套接字」正是首次使用最常见的顺序。
+   此时 `m_iface` 仍是空串，`onDetailFinished()` 就退回 `list.first()`，
+   也就是 awlink0（板载候选按 awlink0/awlink1 补入）。
+   **命令实际动的是 awlink1，只是状态行看错了对象。**
+2. 只有一份 `m_lastInfo`，两路的位速率/回环会互相覆盖，切接口时读到的
+   是上一路的值。
+
+改法：
+
+- 新增 `m_configIface` 记住配置目标，并与 `selectInterface()` 同步 ——
+  页面切换下拉框、点应用配置时都会告诉服务「现在关注谁」；
+- 新增 `m_infos`（`QHash<QString, CanInterface>`），**每一路各存一份读数**，
+  页面上切到哪路就读哪路自己的位速率/回环，不再串台；
+- 下拉框默认值是 `awlink1`，且在 `connect` **之前**就设好了，信号不会发 ——
+  于是「不碰下拉框、直接点应用配置」时服务仍收不到通知（这一条是写测试时
+  才发现的真实漏点）。现在 `buildContent()` 末尾主动同步一次当前值。
+
+**顺带修掉的误导性结论**：配置命令跑完不等于配上了。`ip link set` 在驱动
+不接受某个参数时**仍然 exit 0**，所以现在的流程是「下发 → 回读校验」：
+配完立刻读 `ip -d link`，拿内核实际位速率/回环与期望值比对，不一致就明确报
+「配置未生效：位速率期望 X，实际 Y」，而不是拿命令的退出码当结论。
+
+### 过滤器的四个常见误解
+
+**⓪ 填了 `5AB` 还是收到 `123`，且 `888` 也没有任何提示 —— 输入根本没被提交。**
+
+这不是过滤规则算错，是**页面上那条提交链路没走通**。板端没有物理键盘、
+也没有 Enter 键，所有输入都靠软键盘，而软键盘的「确定」发出的是
+`editingFinished`（`widgets/softkeyboard.cpp` 的 `finish()`）；
+而 `applyFilter()` 原来只接在 `returnPressed` 上。
+
+后果是实机上这条链路**一次都没执行过**：
+规则没下发 → socket 一直是内核默认的全收 → 填 `5AB` 照样收到 `123`；
+连「`888` 超限」的提示也不会出现，因为压根没走到解析那一步。
+
+两个症状一起出现，正是这个原因的指纹：**如果只是规则算错，
+`888` 的报错分支应该是能走到的**。
+
+修法是把提交入口换成 `editingFinished` —— 桌面按回车时两个信号都会发
+（实测 `returnPressed` 紧跟 `editingFinished`），所以回车照样生效，
+同时把软键盘「确定」也覆盖上。
+
+判据（`--can-selftest` 已固化为断言）：改完文本框内容、发一个
+`editingFinished`，`CanService::filters()` 里就该出现对应规则。
+
+**回归成本**：这类 bug 在纯服务层测试里看不见（`canworker` 的过滤逻辑一条没错），
+必须从页面控件出发走真实信号路径。见 `tools/can-tests/filter-ui-e2e.cpp`。
+
+**① 填 `888` 没反应，帧照样全收 —— 因为 888 不是合法标准帧 ID。**
+
+标准帧 ID 只有 **11 位**，上限 `0x7FF` = 2047。输入框按十六进制解析，
+`888` = `0x888` = 2184 > 2047，解析失败，**过滤器根本没下发**，
+于是保持全收 —— 看起来就像「过滤器不生效」。
+
+```
+输入 888  标准帧: ok=0  err=标准帧 ID 上限 7FF，888 需要按扩展帧填写
+输入 888  扩展帧: ok=1  rule=00000888/1FFFFFFF   ← 切到扩展帧就合法了
+```
+
+这个坑在界面上的表现特别容易误判，所以现在做了两件事：
+解析失败时输入框**标红**、状态行**持续显示错误原因**（不会被 RX 计数刷新盖掉）。
+
+**② `1xx` 的范围比直觉大：它包含 `0x123`。**
+
+`1xx` 的 mask 是 `0x700`，只比高 3 位（十六进制的第一位）：
+
+```
+0x123 & 0x700 = 0x100   规则 0x100 & 0x700 = 0x100  → 命中
+0x1AB & 0x700 = 0x100                               → 命中
+0x5AB & 0x700 = 0x500                               → 不命中
+```
+
+所以「过滤设成 `1xx`，发 `123` 还能收到」是**正确的**——`123` 确实在 `1xx` 里。
+真要只收 `0x123` 单帧，填 `123`（不带 x），它会自动变成 `123/7FF`。
+
+**③ 过滤器管收，不管发。**
+
+过滤器只影响「哪些进来的帧会被递交给你的程序」。发送不受任何影响，
+你总能发任何 ID 的帧。这一点和「订阅」类语义一致。
+
+### 页面上怎么用
+
+「应用过滤」输入框接受三种写法（都由 `CanFilterRule::parse()` 解析）：
+
+| 写法 | 等价规则 | 说明 |
+|---|---|---|
+| 留空 | mask=0 | 全收。默认值 |
+| `123` | `123/7FF` | 只收这一帧（自动取满 mask） |
+| `1xx` | `100/700` | 末尾 x 是通配，等价于手册上按位段划分的记法 |
+| `123/7FF` | 原样 | 显式给出 mask，以它为准 |
+
+留空即可恢复全收。**过滤器立即生效，不需要重开接口**（对应
+`CAN_RAW_FILTER` 的运行时语义）。
+
+> 排查提示：「打开了接口但收不到某个 ID」时，第一件事就是看这里是不是
+> 还挂着一条件过滤器 —— 这也是把它摆在界面上、不藏进配置文件的原因。
 
 ---
 
@@ -193,12 +574,15 @@ SoC 原生 CAN 控制器，不是 SPI 转 CAN 的桥片。
 | `CanService::listInterfaces()` | `/sys/class/net` 里 `type == 280` 的设备，**不看 UP**；再把 `awlink0`/`awlink1` 无条件补到最前（板载固定两路，驱动没加载时也要能看见「应该有而没有」）。补进来的名字标 `present = false`，页面的结论据此区分「接口在」与「只是候选」 |
 | `CanService::parseLinkDetail()` | `ip -d link show` 的输出按段切，再取 `can ` 那一行的 ctrlmode / state / berr-counter，以及续行的 `bitrate` |
 | `CanService::applyConfig()` | 组一条 `CommandSequence`：`down` → `type can bitrate <n> loopback on/off` → `up`，交 `CommandInvoker` 串行执行 |
-| `CanService::open()` | `if_nametoindex()` → `socket(PF_CAN, SOCK_RAW, CAN_RAW)` → `bind()` → 订阅错误帧 → 挂 `QSocketNotifier` |
-| `CanService::sendFrame()` | `write(struct can_frame)`；`ENETDOWN` 与 `ENOBUFS` 分别给出「接口未 UP」与「发送队列满」的中文原因 |
-| 接收 | `recv(MSG_DONTWAIT)` 循环读到 `EAGAIN`；`CAN_ERR_FLAG` 的帧翻成中文进日志，不当数据帧上报 |
-| 周期发送 | `QTimer` 在服务里；**离开页面自动停**（`CanPage::onLeave()`），套接字不关 |
+| `CanWorker::open()`（工作线程） | `if_nametoindex()` → `socket(PF_CAN, SOCK_RAW, CAN_RAW)` → `bind()` → 订阅错误帧 → `CanFilterRule` 下发 → 挂 `QSocketNotifier` |
+| `CanService::open()`（GUI 线程） | 只 `emit requestOpen(...)`；结果由 `opened` 信号带回，`isOpen()` 随之更新 |
+| `CanWorker::sendFrame()` | `write(struct can_frame)`；`ENETDOWN` 与 `ENOBUFS` 分别给出「接口未 UP」与「发送队列满」的中文原因 |
+| 接收 | `recv(MSG_DONTWAIT)` 循环读到 `EAGAIN`（上限 256 帧/批）；`CAN_ERR_FLAG` 的帧翻成中文经信号回 GUI 记日志，不当数据帧上报 |
+| 周期发送 | `QTimer` 在工作线程；**离开页面自动停**（`CanPage::onLeave()`），套接字不关 |
+| 过滤器 | `applyFilters()`：空规则传 `nullptr/0` 复位为全收；否则组 `can_filter` 数组一次下发，帧格式位进 mask |
+| 计数 | 在 worker 里 ++，每批 RX 推一次 `countersChanged`；`resetCounters()` 也投递到 worker 执行，避免与 RX 回调竞争 |
 | 文本解析 | `parseFrameId` / `parseFrameData` 是纯函数，`--can-selftest` 直接回归 |
-| 离线自检 | `./HMI-T113S4 --can-selftest`：43 项断言覆盖帧 ID/数据解析、`ip -d link show` 解析（含 lo 段串台、`state UNKNOWN` 两处坑）、cansend 文本一致性。退出码 0 = 通过；不需要板子 |
+| 离线自检 | `./HMI-T113S4 --can-selftest`：102 项断言覆盖帧 ID/数据解析、`ip -d link show` 解析（含 lo 段串台、`state UNKNOWN` 两处坑）、cansend 文本一致性，以及**页面层**的四条链路：过滤器提交（改文本 → `editingFinished` → 规则真的进了 `CanService`）、RTR 勾选框的数据框联动、**接口选择隔离**（选 awlink1 就只认 awlink1，不会退回 awlink0）、**「接口就绪」不等于「套接字已打开」**（投一个 DeviceReady 不会点亮发送按钮）。退出码 0 = 通过；不需要板子 |
 | 计数 | RX/TX 计数并进页面状态行，不单独占一行 |
 
 ### `ip -d link show` 解析的两个坑
@@ -219,6 +603,55 @@ SoC 原生 CAN 控制器，不是 SPI 转 CAN 的桥片。
 `IFLA_CAN_BITTIMING`（`drivers/net/can/dev.c:1135-1137`），iproute2 对应的
 打印也就整行缺失。所以「解析不到 bitrate」是正常状态（还没配），
 不是解析失败 —— 页面据此显示「尚未设置位速率」而不是 `0 bps`。
+
+---
+
+## 五·五、vcan 端到端回归（桌面可跑，不需要板子）
+
+```sh
+bash tools/can-tests/run-tests.sh
+```
+
+脚本跑**两组**测试，任一组失败都会非零退出。
+
+### 第一组 `vcan-e2e.cpp` —— 服务层（CanService / CanWorker）
+
+1. 打开 `vcan0`（无过滤器）→ 由**独立 socket** 扮演对端发包 → 必须收到；
+2. 设过滤器 `1xx` → 发 `0x1AB` 必须收到；
+3. 发 `0x5AB` 必须**收不到**（过滤器真的在内核里拦住了）；
+4. 清空过滤器 → 再发 `0x5AB` 必须又能收到（「恢复全收」这条路是对的）。
+
+为什么值得单独一个测试：上面第 1 步和第 4 步正是「全收传 nullptr/0」这个 bug
+的唯一暴露方式 —— 它不报错、不影响发送、只看静态代码也看不出来，
+只有在真接口上收发一次才会发现接收区是空的。
+
+### 第二组 `filter-ui-e2e.cpp` —— 页面层（CanPage）
+
+从 `CanPage` 的真实控件出发，走**真实信号路径**：
+
+1. 空过滤器 → 必须全收；
+2. 填入 `5AB`，发一个 `editingFinished`（= 软键盘点「确定」）→
+   发 `0x123` 收不到、发 `0x5AB` 收得到；
+3. 填 `888`（超标准帧上限）→ 输入框必须标红；
+4. 非法输入不得下发新规则（`5AB` 那条仍然生效）；
+5. 清空 → 恢复全收。
+
+为什么必须两组：worker 的过滤逻辑可以在没有界面的情况下测通，但
+「规则有没有从界面送下去」是另一条链路，坏了两者症状**完全一样**
+（都是「过滤器不生效」）。本轮就踩在第二条上 —— `applyFilter()` 只接了
+`returnPressed`，而板端唯一的输入设备是软键盘、它发的是 `editingFinished`，
+过滤逻辑一条没错却在实机上从未执行过。第一组测试对这个 bug 完全无感。
+
+用 user namespace 自建 netns 跑，**不需要 root**：
+
+```sh
+unshare -Ur -n bash -c 'ip link add dev vcan0 type vcan; ip link set vcan0 up; ...'
+```
+
+> 注意 vcan 的 `recv_own_msgs` 默认是 0：**自己发的帧不会回给自己**。
+> 所以测试必须用两个 socket（一个发、一个收），否则会误判成「收不到」。
+> 真实 awlink 开了 `IFF_ECHO`，行为不同（自己的发帧会在本地收到一份），
+> 这一点见第四节。
 
 ---
 
@@ -268,17 +701,19 @@ SoC 原生 CAN 控制器，不是 SPI 转 CAN 的桥片。
 
 ```sh
 ls /sys/class/net/                          # 应有 awlink0 / awlink1
-cat /sys/class/net/awlink0/type             # 280
+cat /sys/class/net/awlink1/type             # 280
 dmesg | grep -i awlink                     # "awlink driver probe ok"
 ```
 
 ### 1. 配位速率并起来（必须先设位速率）
 
+下面用 `awlink1`（本板常态那一路，见第 2 节）；换 `awlink0` 时命令完全一样。
+
 ```sh
-ip link set awlink0 down
-ip link set awlink0 type can bitrate 500000
-ip link set awlink0 up
-ip -d link show dev awlink0
+ip link set awlink1 down
+ip link set awlink1 type can bitrate 500000
+ip link set awlink1 up
+ip -d link show dev awlink1
 ```
 
 最后一条应看到：
@@ -290,9 +725,32 @@ ip -d link show dev awlink0
 
 `state ERROR-ACTIVE` 是正常；`STOPPED` 表示接口还没 up。
 
-### 2. 两路互测（用板上自带的端接，两根杜邦线）
+### 2. 本板的实际用法：只用 CAN1
 
-按教程的做法，把 **CAN0 H 接 CAN1 H、CAN0 L 接 CAN1 L**（同极性，不要交叉）：
+> **CAN0 让给触摸。** 板端 J14 把 PB2/PB3 在「CAN0」与「触摸复位/中断」之间二选一，
+> 而这两个功能不能同时成立。既然要触摸，就固定用 **CAN1（awlink1）**——
+> 它的 PB4/PB5 不受这个跳线影响。
+>
+> 所以：页面默认选 awlink1，不必再改 CAN0 的配置；`awlink0` 保持 DOWN 即可，
+> 应用不会去动它（`applyConfig` / `open` 都只作用在用户选中的那一路）。
+
+单路自测（CAN1 自己回环，不需要对端和接线）：
+
+```sh
+ip link set awlink1 down
+ip link set awlink1 type can bitrate 500000 loopback on
+ip link set awlink1 up
+candump awlink1 &
+cansend awlink1 123#1122
+```
+
+页面对应：接口选 `awlink1` → 勾「回环」→「应用配置」→「打开接口」→「发送一帧」，
+接收区应出现自己发的那帧。
+
+### 3. 两路互测（**仅当** J14 在 CAN 侧、放弃触摸时才做）
+
+把 **CAN0 H 接 CAN1 H、CAN0 L 接 CAN1 L**（同极性，不要交叉）。注意这要求 J14 在 CAN 侧，
+也就是触摸不工作：
 
 ```sh
 ip link set awlink1 down
@@ -309,37 +767,45 @@ cansend awlink0 123#1122334455667788
 的 `berr-counter tx` 保持 0 —— 非 0 说明总线上没人应答（对端没 up / 线接错 /
 位速率不一致）。
 
-### 3. 单板回环（没有对端时）
+### 4. 回环是怎么实现的
 
-驱动支持 `CAN_CTRLMODE_LOOPBACK`，发帧时走 `SELF_RCV_REQ` 而不是 `TRANS_REQ`
-（`sunxi_awlink.c:318-320`），此时不需要任何外部接线：
+驱动侧支持 `CAN_CTRLMODE_LOOPBACK`：发帧时写的是 `SELF_RCV_REQ` 而不是
+`TRANS_REQ`（`sunxi_awlink.c:318-320`），控制器的接收端直接取到刚发出的帧，
+不需要任何外部接线和对端。第 2 节用的就是这条路。
 
-```sh
-ip link set awlink0 down
-ip link set awlink0 type can bitrate 500000 loopback on
-ip link set awlink0 up
-candump awlink0 &
-cansend awlink0 123#1122
-```
+另外驱动在 `sunxi_awlink.c:694` 设了 `dev->flags |= IFF_ECHO`，
+所以即使**不**开回环，内核也会通过 echo_skb 回一份本地副本
+（`can_send()` → `can_get_echo_skb()`，`net/can/dev.c`）。
+两者区别：
 
-页面上对应：勾「回环」→「应用配置」→「打开接口」→「发送一帧」，
-接收区应出现自己发的那帧。
+| 方式 | 帧有没有真的上总线 | 用途 |
+|---|---|---|
+| 回环 ctrlmode | 不上（控制器内部自收） | **验证本机收发链路**，不影响总线 |
+| IFF_ECHO 回显 | 上了（对端能收到） | 自己的发帧也会出现在本地接收里 |
 
-### 4. 页面操作顺序
+所以判读接收区时要注意：如果同一帧收到了两份，那是 echo + 真实对端各一份，
+不是发送了两次。
 
-1. 选接口（`awlink0`）→ 选位速率 →「应用配置」（失败时看日志里 `ip` 的 stderr）；
+### 5. 页面操作顺序
+
+本板常态（只用 CAN1）：
+
+1. 接口选 `awlink1`（默认就是它）→ 位速率 → 需要自测时勾「回环」→「应用配置」
+   （失败时看日志里 `ip` 的 stderr）；
 2. 「打开接口」；
 3. 填帧 ID 与数据 →「发送一帧」或「周期发送」；
-4. 接收区按 `ID  [DLC]  数据` 显示，与 `candump` 的列一致，方便对拍。
+4. 想只听某一段 ID 就在「应用过滤」里填 `1xx` 之类，留空即全收；
+5. 接收区按 `ID  [DLC]  数据` 显示，与 `candump` 的列一致，方便对拍。
 
 ### 排查表
 
 | 现象 | 原因 |
 |---|---|
 | 页面状态行报「未发现 CAN 接口」 | 内核没开 `CONFIG_CAN` / `CONFIG_AWLINK_SUN8I`；`ls /sys/class/net` 确认。注意下拉框里仍有 awlink0/1 —— 那是板载候选名，不代表设备存在（`CanInterface::present` 为 false） |
-| 有 awlink0 但「应用配置」失败 | 接口已 UP（改不了位速率，`-EBUSY`）；先「关闭」再配，或序列里的 down 失败查日志 |
+| 选了接口但「应用配置」失败 | 接口已 UP（改不了位速率，`-EBUSY`）；先「关闭」再配，或序列里的 down 失败查日志 |
 | `ip link set up` 失败 `Invalid argument` | 位速率为 0，`open_candev()` 拒绝 |
-| 打开成功、发出去没人收 | **J14 跳线在 1-2 侧（给触摸）**——这是首位嫌疑；或 CAN0 H/L 与对端接反；或两边位速率不同。注意这与 dts 无关，改 `ctp@14` 不会改善（见第四节） |
+| 用 awlink0 打开成功但发出去没人收 | **J14 跳线在 1-2 侧（给触摸）**——这是首位嫌疑；或 CAN0 H/L 与对端接反；或两边位速率不同。注意这与 dts 无关，改 `ctp@14` 不会改善（见第四节）。本板常态请直接用 awlink1 |
+| 打开了接口但收不到某个 ID | 先看过滤器是不是还挂着一条件、且填的 ID 是否超出标准帧 7FF（见第三·六节）；再确认发送端位速率与本端一致 |
 | `berr-counter tx` 一直涨 | 总线上没有第二个节点应答（单节点必错，这是 CAN 的正常行为，不是故障） |
 | 自己发自己收不到 | 没开回环。awlink 在 `sunxi_awlink.c:694` 设了 `IFF_ECHO`，内核会经 echo_skb 做本地回环，所以这条路是通的 |
 | 发送返回 `ENOBUFS` | TX 队列满，通常伴随上面的 tx 错误计数增长 |
@@ -349,17 +815,19 @@ cansend awlink0 123#1122
 
 ## 七、以后要扩的时候
 
-1. **两路同时收发**：`CanService` 目前只持一个套接字 + 一个 `m_iface`。
-   要并行，改成 `QHash<QString, int>` 存 fd、每个 fd 一个 `QSocketNotifier`，
-   **不要**在页面里再 `new` 一个套接字绕开服务；
-2. **过滤器**：`setsockopt(SOL_CAN_RAW, CAN_RAW_FILTER, ...)` 传 `struct can_filter`
-   数组即可，加在 `open()` 里，页面不用改。高负载总线上必须加，
-   否则所有帧都进用户态；
+1. **两路同时收发**：`CanWorker` 目前只持一个 fd + 一个 `m_iface`。
+   要并行，改成 `QHash<QString, int>` 存 fd、每个 fd 一个 `QSocketNotifier`
+   （仍在这条工作线程里），**不要**在页面里再 `new` 一个套接字绕开服务。
+   本板不需要 —— CAN0 的引脚让给触摸了；
+2. **更多过滤规则**：界面现在只能填一条（够日常排查）。要支持多条，
+   把 `m_filter` 换成可增删的列表控件，`CanService::setFilters()` 已经是
+   收 `QList<CanFilterRule>`，服务与 worker 侧不用改；内核上限 512 条
+   （`CAN_RAW_FILTER_MAX`）。
 3. **CAN FD**：T113 的 awlink **不支持** FD。`ctrlmode_supported` 里
    （`sunxi_awlink.c:701-704`）只有 `BERR_REPORTING / LISTENONLY / LOOPBACK /
    3_SAMPLES`，没有 `CAN_CTRLMODE_FD`；`alloc_candev()` 的 echo_skb 数量也是 1。
    真要 FD 得换芯片或外挂 SPI-CAN 桥；
-4. **收发线程化**：现在 `write()` 是同步的，TX 队列满时会短暂阻塞在
-   `sunxi_awlink_start_xmit()` 的 200 次 `udelay(50)` 轮询里（最长约 10ms）。
-   高频发送（>1kHz）时应把写操作挪进工作线程，页面只投递帧；
+4. **更高频的发送**：收发已经在工作线程里了。若以后要 >1kHz 周期发送，
+   注意 `QTimer` 的精度（默认 CoarseTimer）与 TX 队列深度，
+   可考虑在 worker 内用「一次唤醒补发 N 帧」而不是每帧一个定时器；
 5. 不要恢复 `qmake CONFIG+=hmi_can`，理由见第二节。

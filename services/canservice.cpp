@@ -1,4 +1,5 @@
 #include "canservice.h"
+#include "canworker.h"
 #include "command.h"
 #include "commandinvoker.h"
 #include "logpanel.h"
@@ -9,22 +10,12 @@
 #include <QDir>
 #include <QFile>
 #include <QRegularExpression>
-#include <QSocketNotifier>
-#include <QTimer>
+#include <QThread>
 
 #include <cstring>
 
-#ifdef Q_OS_LINUX
-#include <errno.h>
-#include <net/if.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-#include <linux/can.h>
-#include <linux/can/error.h>
-#include <linux/can/raw.h>
-#include <linux/if_arp.h>
-#endif
+// 本文件**不再**直接包含 <linux/can.h>：fd 的一切操作都在 canworker.cpp 里。
+// GUI 侧只做枚举（读 sysfs）、配置（跑 ip 命令）与状态汇总，全是跨平台代码。
 
 namespace {
 
@@ -70,78 +61,6 @@ quint32 ifaceFlags(const QString &name)
                               .toUInt(&ok, 16);          // sysfs 里是 0x1003 这种带前缀的十六进制
     return ok ? flags : 0;
 }
-
-#ifdef Q_OS_LINUX
-// 把 CAN 错误帧的类别位翻成一行中文。
-// 内核在上报错误帧时把类别放在 can_id 的低位，具体细节在 data[] 里
-// （include/uapi/linux/can/error.h 的位定义与 data 下标注释）。
-//
-// 整个函数（含签名）都放在 Q_OS_LINUX 里：struct can_frame 与 CAN_ERR_* 只有
-// Linux 内核头提供，Windows 桌面 Kit 编不过。唯一的调用点在 onReadable()，
-// 它本来就在同一个条件里。
-QString errText(const struct can_frame &raw)
-{
-    QStringList parts;
-    if (raw.can_id & CAN_ERR_TX_TIMEOUT)
-        parts << QObject::tr("发送超时");
-    if (raw.can_id & CAN_ERR_BUSOFF)
-        parts << QObject::tr("总线关闭 BUS-OFF");
-    if (raw.can_id & CAN_ERR_ACK)
-        parts << QObject::tr("无应答（总线上没有其它节点）");
-    if (raw.can_id & CAN_ERR_BUSERROR)
-        parts << QObject::tr("总线错误");
-    if (raw.can_id & CAN_ERR_RESTARTED)
-        parts << QObject::tr("控制器已自动恢复");
-    if (raw.can_id & CAN_ERR_CRTL) {
-        QString ctrl;
-        switch (raw.data[1]) {
-        case CAN_ERR_CRTL_RX_OVERFLOW: ctrl = QObject::tr("接收溢出"); break;
-        case CAN_ERR_CRTL_TX_OVERFLOW: ctrl = QObject::tr("发送溢出"); break;
-        case CAN_ERR_CRTL_RX_WARNING:  ctrl = QObject::tr("接收错误警告"); break;
-        case CAN_ERR_CRTL_TX_WARNING:  ctrl = QObject::tr("发送错误警告"); break;
-        case CAN_ERR_CRTL_RX_PASSIVE:  ctrl = QObject::tr("接收错误被动"); break;
-        case CAN_ERR_CRTL_TX_PASSIVE:  ctrl = QObject::tr("发送错误被动"); break;
-        default:                       ctrl = QObject::tr("控制器错误"); break;
-        }
-        parts << ctrl;
-    }
-    if (raw.can_id & CAN_ERR_PROT) {
-        // data[2] 是错误类别位，data[3] 是出错位置码（LOC_*）。
-        // 两者是不同维度：类别说「哪种错」，位置说「在帧的哪一段出的」。
-        // 例如 CRC 错的表现是 data[2]=FORM + data[3]=LOC_CRC_SEQ，
-        // <linux/can/error.h> 里没有独立的 CAN_ERR_PROT_CRC 宏。
-        QString prot;
-        if (raw.data[2] & CAN_ERR_PROT_BIT)
-            prot = QObject::tr("位错误");
-        else if (raw.data[2] & CAN_ERR_PROT_FORM)
-            prot = QObject::tr("格式错误");
-        else if (raw.data[2] & CAN_ERR_PROT_STUFF)
-            prot = QObject::tr("填充错误");
-        else if (raw.data[2] & CAN_ERR_PROT_OVERLOAD)
-            prot = QObject::tr("总线过载");
-        else if (raw.data[2] & CAN_ERR_PROT_BIT0)
-            prot = QObject::tr("无法发出显性位");
-        else if (raw.data[2] & CAN_ERR_PROT_BIT1)
-            prot = QObject::tr("无法发出隐性位");
-        else
-            prot = QObject::tr("协议错误");
-
-        if (raw.data[3] == CAN_ERR_PROT_LOC_CRC_SEQ)
-            prot += QObject::tr("（CRC 序列）");
-        else if (raw.data[3] == CAN_ERR_PROT_LOC_ACK)
-            prot += QObject::tr("（ACK 位）");
-        else if (raw.data[3] == CAN_ERR_PROT_LOC_EOF)
-            prot += QObject::tr("（帧结束）");
-
-        if (raw.data[2] & CAN_ERR_PROT_TX)
-            prot += QObject::tr("（发送时）");
-        parts << prot;
-    }
-    if (parts.isEmpty())
-        parts << QStringLiteral("0x%1").arg(raw.can_id & CAN_ERR_MASK, 0, 16);
-    return parts.join(QStringLiteral(" / "));
-}
-#endif // Q_OS_LINUX
 
 } // namespace
 
@@ -253,19 +172,27 @@ CanService *CanService::instance()
 
 CanService::CanService(QObject *parent)
     : DeviceService(QStringLiteral("can"), QObject::tr("CAN"), 0, parent)
-    , m_fd(-1)
-    , m_notifier(nullptr)
-    , m_periodic(new QTimer(this))
-    , m_detailJob(-1)
-    , m_configPending(false)
+    , m_thread(nullptr)
+    , m_worker(nullptr)
+    , m_open(false)
+    , m_periodic(false)
     , m_rxCount(0)
     , m_txCount(0)
+    , m_detailJob(-1)
+    , m_configPending(false)
+    , m_configBitrate(0)
+    , m_configLoopback(false)
 {
+
+    // 跨线程信号要传自定义类型，必须先注册。漏注册的表现是 Qt 打印
+    // "Cannot queue arguments of type ..." 并**静默丢弃**整个 queued 调用
+    // —— 帧收不到、日志不出现，但没有任何报错指向这里。
     qRegisterMetaType<CanFrame>("CanFrame");
+    qRegisterMetaType<CanFilterRule>("CanFilterRule");
+    qRegisterMetaType<QList<CanFilterRule> >("QList<CanFilterRule>");
     qRegisterMetaType<CanInterface>("CanInterface");
 
-    m_periodic->setTimerType(Qt::CoarseTimer);
-    connect(m_periodic, &QTimer::timeout, this, &CanService::onPeriodicTick);
+    startWorker();
 
     connect(ProcessRunner::instance(), &ProcessRunner::finished,
             this, &CanService::onDetailFinished);
@@ -275,11 +202,23 @@ CanService::CanService(QObject *parent)
 
 CanService::~CanService()
 {
-#ifdef Q_OS_LINUX
-    // ::close() 是 POSIX 的；Windows 上没有同名函数，桌面 Kit 会编不过。
-    if (m_fd >= 0)
-        ::close(m_fd);
-#endif
+    if (!m_thread)
+        return;
+
+    // 关闭顺序（qt-threading 的关停约定）：
+    //   1) 先在**工作线程**上跑 shutdown（关 fd、停定时器）——
+    //      直接 quit() 会让 fd 留在那条线程之外，析构顺序就不可控了；
+    //   2) 再 quit() 让事件循环退出；
+    //   3) wait() 阻塞到线程真的结束。这里是启动期退出的唯一等待，
+    //      有界（3s）且发生在程序收尾，不在事件循环里，可接受。
+    emit requestShutdown();
+    m_thread->quit();
+    if (!m_thread->wait(3000)) {
+        LogPanel::post(QStringLiteral("CAN 工作线程未在 3s 内退出，强制终止"),
+                       LogPanel::Warn);
+        m_thread->terminate();
+        m_thread->wait(1000);
+    }
 }
 
 QStringList CanService::bitRates()
@@ -549,6 +488,25 @@ QString CanService::currentInterface() const
     return m_iface;
 }
 
+CanInterface CanService::interfaceInfo(const QString &name) const
+{
+    return m_infos.value(name, CanInterface());
+}
+
+void CanService::selectInterface(const QString &name)
+{
+    if (name == m_configIface)
+        return;
+    m_configIface = name;
+    // 立刻用已知快照刷新一次状态行，不必等下一轮 `ip -d link`
+    // （那个是异步的，中间会有几百毫秒仍显示旧接口的结论）。
+    if (m_infos.contains(name)) {
+        m_lastInfo = m_infos.value(name);
+        if (!isOpen())
+            publish(DeviceOff, m_lastInfo.summary());
+    }
+}
+
 void CanService::refresh()
 {
     if (m_detailJob >= 0)
@@ -580,18 +538,90 @@ void CanService::onDetailFinished(int jobId, int exitCode, int, const QString &o
     }
 
     // 当前接口的快照单独留一份，summary() / 状态行用它。
-    // 还没选过接口时（m_iface 为空）取列表第一个，即 awlink0。
-    const QString wanted = m_iface.isEmpty()
-                           ? (list.isEmpty() ? QString() : list.first().name)
-                           : m_iface;
-    for (const CanInterface &info : list) {
-        if (info.name == wanted) {
-            m_lastInfo = info;
-            break;
-        }
-    }
+    //
+    // 看哪个接口的顺序：选中/正在配置的那个 → 列表第一个。
+    //
+    // 这里原来写的是 `m_iface.isEmpty() ? list.first() : m_iface`，
+    // 而 m_iface 只在 open() 里才被赋值 —— 于是「选 awlink1 点应用配置、
+    // 但还没打开套接字」时 m_iface 仍是空的，m_lastInfo 取到了列表第一个
+    // awlink0（板载候选按 awlink0/awlink1 补入），状态行就报
+    // 「awlink0 尚未设置位速率」，读起来像是配置失败、配错了对象。
+    // 实际 `ip link set` 动的是 awlink1。这是本轮用户报的问题一。
+    const QString wanted = !m_configIface.isEmpty()
+                           ? m_configIface
+                           : (m_iface.isEmpty()
+                              ? (list.isEmpty() ? QString() : list.first().name)
+                              : m_iface);
+    // 每一路各存一份：两路独立，位速率/回环可以不同，页面切接口时
+    // 必须读到那一路自己的值（见 canservice.h 的 interfaceInfo 说明）。
+    m_infos.clear();
+    for (const CanInterface &info : list)
+        m_infos.insert(info.name, info);
+
+    m_lastInfo = m_infos.contains(wanted) ? m_infos.value(wanted) : CanInterface();
 
     emit interfacesChanged(list);
+
+    // ── 配置回读校验 ──
+    // 只有真正拿到目标接口的读数才比：接口不存在时 m_lastInfo 是空快照，
+    // 拿它比会误报「位速率没生效」。
+    if (m_configVerify) {
+        m_configVerify = false;
+        if (m_lastInfo.isValid() && m_lastInfo.present) {
+            const bool rateOk = (m_lastInfo.bitrate == m_configBitrate);
+            const bool loopOk = (m_lastInfo.loopback == m_configLoopback);
+            if (!rateOk || !loopOk) {
+                QStringList diffs;
+                if (!rateOk)
+                    diffs << tr("位速率期望 %1，实际 %2")
+                             .arg(m_configBitrate)
+                             .arg(m_lastInfo.bitrate > 0
+                                  ? QString::number(m_lastInfo.bitrate)
+                                  : tr("未设置"));
+                if (!loopOk)
+                    diffs << tr("回环期望 %1，实际 %2")
+                             .arg(m_configLoopback ? tr("开") : tr("关"))
+                             .arg(m_lastInfo.loopback ? tr("开") : tr("关"));
+                publish(DeviceError, tr("%1 配置未生效：%2")
+                        .arg(m_lastInfo.name, diffs.join(QStringLiteral("；"))));
+                return;
+            }
+            // 位速率与回环都对上了 = **链路层**配好了。
+            //
+            // 但「链路层就绪」不等于「本程序能收发」：
+            //   · 接口 UP      = `ip link set up` 成功，内核开始处理总线电平；
+            //   · 套接字已打开 = socket(PF_CAN) + bind 成功，才能收帧、发帧。
+            // 这两个概念被同一个状态码顶替过一次，症状是：点「应用配置」后
+            // 接口自动启动了、看起来一切正常，点「发送一帧」却提示
+            // 「CAN 未打开，发送取消」；必须先「关闭」再「打开接口」才行。
+            // 原因是这里当时发的是 `m_lastInfo.up ? DeviceReady : DeviceOff`，
+            // 页面又从 DeviceReady 反推「已打开」，于是发送按钮被误点亮，
+            // 而 CanService::m_open 仍是 false（worker 没建 socket），
+            // sendFrame() 一进门就拦掉。
+            //
+            // 现在的处理：回读通过就顺手把套接字开起来，让「应用配置」真正
+            // 达到「配好即可用」。状态码不在这里推断 —— open() 内部发
+            // DeviceBusy，随后 onWorkerOpened() 按套接字的真实结果发
+            // DeviceReady 或 DeviceError。
+            if (!m_lastInfo.up) {
+                // 位速率对上了但接口没起来。此时 bind 仍会成功（内核允许对
+                // DOWN 的接口 bind），可收不到任何帧 —— 与其让用户以为开了，
+                // 不如明确说没起来。
+                publish(DeviceError,
+                        tr("%1 位速率已配置，但接口未启动（检查内核日志）")
+                        .arg(m_lastInfo.name));
+                return;
+            }
+
+            LogPanel::post(tr("CAN %1 已配置 %2 bps%3，正在打开套接字")
+                           .arg(m_lastInfo.name)
+                           .arg(m_lastInfo.bitrate)
+                           .arg(m_lastInfo.loopback ? tr(" · 回环") : QString()),
+                           LogPanel::Ok);
+            open(m_lastInfo.name);
+            return;
+        }
+    }
 
     if (isOpen()) {
         publish(DeviceReady, publishDetail());
@@ -624,7 +654,10 @@ void CanService::onDetailFinished(int jobId, int exitCode, int, const QString &o
 QString CanService::publishDetail() const
 {
     QStringList parts;
-    parts << m_iface;
+    // 打开着就报套接字绑定的那一路（那才是数据真正走的接口）；
+    // 没打开但配置过，报配置目标 —— 两个名字一致时不会看出区别，
+    // 不一致时（比如刚 open 了 awlink1 又去配 awlink0）必须报正在用的那个。
+    parts << (!m_iface.isEmpty() ? m_iface : m_configIface);
     if (m_lastInfo.bitrate > 0)
         parts << tr("%1 bps").arg(m_lastInfo.bitrate);
     if (m_lastInfo.loopback)
@@ -647,6 +680,14 @@ void CanService::applyConfig(const QString &name, int bitrate, bool loopback)
         LogPanel::post(QStringLiteral("CAN 已有配置动作在执行，忽略本次请求"), LogPanel::Warn);
         return;
     }
+
+    // 记住这次要配的是谁、配成什么。之后的状态行、刷新取快照都以它为准，
+    // 不再退回「列表第一个」（那是 awlink0，用户根本没选它）。
+    // 期望值用来回读校验：`ip link set` 在参数不被驱动接受时**仍然 exit 0**
+    // （例如驱动不支持某个 ctrlmode），只看退出码会误报「配置成功」。
+    m_configIface = name;
+    m_configBitrate = bitrate;
+    m_configLoopback = loopback;
 
     // 顺序不能变：位速率和 ctrlmode 在内核里都要求接口先 DOWN
     // （drivers/net/can/dev.c:937 与 :978 的 `if (dev->flags & IFF_UP) return -EBUSY;`）。
@@ -692,15 +733,26 @@ void CanService::onConfigFinished(const QString &description, bool ok, const QSt
 
     m_configPending = false;
 
-    // 不论成败都重读位速率与 ctrlmode：页面上的「回环」开关和状态行都以内核为准，
-    // 不能拿用户刚点的值当结果（-EBUSY、驱动不支持都会让 set 静默失败，
-    // exit code 仍是 0 —— ip 只在参数错时才非零退出）。
+    if (!ok) {
+        m_configVerify = false;
+        publish(DeviceError, tr("配置失败: %1").arg(summary));
+        return;
+    }
+
+    // 命令跑完不等于配上了。`ip link set` 在驱动不接受某个参数时
+    // **仍然 exit 0**（典型：驱动不支持某个 ctrlmode），只看退出码会误报成功。
+    // 所以置上回读标记，等 refresh() 把内核读数取回来后与期望值比对，
+    // 结论由「内核实际是什么」决定，而不是「命令返回了什么」。
+    m_configVerify = true;
     refresh();
 
-    if (ok)
-        publish(isOpen() ? DeviceReady : DeviceOff, summary);
-    else
-        publish(DeviceError, tr("配置失败: %1").arg(summary));
+    // 这一句只是「命令层面跑通了」，真正的结论在 onDetailFinished 回读之后。
+    publish(DeviceBusy, tr("已下发 %1 @ %2，回读校验中").arg(m_configIface).arg(m_configBitrate));
+}
+
+QString CanService::configInterface() const
+{
+    return m_configIface;
 }
 
 void CanService::setLinkUp(const QString &name, bool up)
@@ -716,196 +768,142 @@ void CanService::setLinkUp(const QString &name, bool up)
                                                         : QStringLiteral("down")));
 }
 
-bool CanService::open(const QString &name)
-{
-    if (isOpen() && name == m_iface)
-        return true;
-    close();
+// ─────────────────── 工作线程 ───────────────────
 
+void CanService::startWorker()
+{
+    m_thread = new QThread(this);
+    m_thread->setObjectName(QStringLiteral("canWorker"));
+
+    // worker 没有 parent：moveToThread 要求对象没有父对象，
+    // 否则 Qt 会拒绝迁移。它的销毁由 m_thread 的 finished 兜住。
+    m_worker = new CanWorker;
+    m_worker->moveToThread(m_thread);
+
+    // GUI → 工作线程（跨线程自动排成 QueuedConnection）
+    connect(this, &CanService::requestOpen, m_worker, &CanWorker::open);
+    connect(this, &CanService::requestClose, m_worker, &CanWorker::close);
+    connect(this, &CanService::requestSetFilters, m_worker, &CanWorker::setFilters);
+    connect(this, &CanService::requestSend, m_worker, &CanWorker::sendFrame);
+    connect(this, &CanService::requestStartPeriodic, m_worker, &CanWorker::startPeriodic);
+    connect(this, &CanService::requestStopPeriodic, m_worker, &CanWorker::stopPeriodic);
+    connect(this, &CanService::requestResetCounters, m_worker, &CanWorker::resetCounters);
+    connect(this, &CanService::requestShutdown, m_worker, &CanWorker::shutdown);
+
+    // 工作线程 → GUI
+    connect(m_worker, &CanWorker::opened, this, &CanService::onWorkerOpened);
+    connect(m_worker, &CanWorker::closed, this, &CanService::onWorkerClosed);
+    connect(m_worker, &CanWorker::frameReceived, this, &CanService::frameReceived);
+    connect(m_worker, &CanWorker::frameSent, this, &CanService::frameSent);
+    connect(m_worker, &CanWorker::sendFailed, this, &CanService::sendFailed);
+    connect(m_worker, &CanWorker::periodicChanged, this, [this](bool running) {
+        m_periodic = running;
+        emit periodicChanged(running);
+    });
+    connect(m_worker, &CanWorker::countersChanged, this, &CanService::onWorkerCounters);
+    connect(m_worker, &CanWorker::log, this, &CanService::onWorkerLog);
+
+    connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
+    m_thread->start();
+}
+
+void CanService::onWorkerOpened(const QString &iface, bool ok, const QString &error)
+{
+    m_open = ok;
+    if (ok) {
+        m_iface = iface;
+        LogPanel::post(QStringLiteral("CAN %1").arg(iface), LogPanel::Ok);
+        publish(DeviceReady, publishDetail());
+    } else {
+        LogPanel::post(QStringLiteral("CAN 打开失败: %1").arg(error), LogPanel::Error);
+        publish(DeviceError, error);
+    }
+    emit opened(iface, ok, error);
+}
+
+void CanService::onWorkerClosed(const QString &iface)
+{
+    m_open = false;
+    m_periodic = false;
+    publish(DeviceOff, iface.isEmpty() ? tr("已关闭") : tr("%1 已关闭").arg(iface));
+}
+
+void CanService::onWorkerCounters(int rx, int tx)
+{
+    m_rxCount = rx;
+    m_txCount = tx;
+    // 打开着就顺手刷新状态行的计数。未打开时不推，避免盖掉「未发现接口」这类结论。
+    if (m_open)
+        publish(DeviceReady, publishDetail());
+}
+
+void CanService::onWorkerLog(const QString &text, int level)
+{
+    // CanWorker 里不能直接用 LogPanel：虽然 LogPanel::post 本身线程安全，
+    // 但保持「工作线程只发信号」这条边界，日志也走队列回到 GUI 线程再记。
+    LogPanel::Level lv = LogPanel::Info;
+    switch (level) {
+    case 1:  lv = LogPanel::Warn;  break;
+    case 2:  lv = LogPanel::Error; break;
+    case 3:  lv = LogPanel::Ok;    break;
+    default: lv = LogPanel::Info;  break;
+    }
+    LogPanel::post(QStringLiteral("CAN %1").arg(text), lv);
+}
+
+// ─────────────────── 收发门面 ───────────────────
+
+void CanService::open(const QString &name)
+{
     if (name.isEmpty()) {
         publish(DeviceError, tr("接口为空"));
-        return false;
+        return;
     }
+    if (m_open && name == m_iface)
+        return;
 
-#ifdef Q_OS_LINUX
-    const QByteArray iface = name.toLocal8Bit();
-    const unsigned int index = ::if_nametoindex(iface.constData());
-    if (index == 0) {
-        const QString reason = tr("接口 %1 不存在").arg(name);
-        LogPanel::post(QStringLiteral("CAN %1").arg(reason), LogPanel::Error);
-        publish(DeviceError, reason);
-        return false;
-    }
-
-    const int fd = ::socket(PF_CAN, SOCK_RAW, CAN_RAW);
-    if (fd < 0) {
-        const QString reason = tr("创建 CAN 套接字失败: %1").arg(QString::fromLocal8Bit(strerror(errno)));
-        LogPanel::post(QStringLiteral("CAN %1").arg(reason), LogPanel::Error);
-        publish(DeviceError, reason);
-        return false;
-    }
-
-    struct sockaddr_can addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.can_family  = AF_CAN;
-    addr.can_ifindex = static_cast<int>(index);
-
-    if (::bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
-        const QString reason = tr("bind %1 失败: %2")
-                                   .arg(name, QString::fromLocal8Bit(strerror(errno)));
-        LogPanel::post(QStringLiteral("CAN %1").arg(reason), LogPanel::Error);
-        ::close(fd);
-        publish(DeviceError, reason);
-        return false;
-    }
-
-    // 订阅总线错误帧：只靠 RX 数据帧看不出「总线上没有对端」还是「对端在报错」。
-    // 掩码取常见的几类，其余（如 CRTL 的溢出位）也算在 CRTL 里一并上报。
-    const can_err_mask_t errMask = CAN_ERR_TX_TIMEOUT | CAN_ERR_CRTL | CAN_ERR_PROT
-                                   | CAN_ERR_BUSOFF | CAN_ERR_ACK | CAN_ERR_BUSERROR
-                                   | CAN_ERR_RESTARTED;
-    if (::setsockopt(fd, SOL_CAN_RAW, CAN_RAW_ERR_FILTER, &errMask, sizeof(errMask)) < 0)
-        LogPanel::post(QStringLiteral("CAN 错误帧订阅失败（不影响收发）"), LogPanel::Warn);
-
-    m_fd = fd;
     m_iface = name;
-    m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
-    connect(m_notifier, &QSocketNotifier::activated, this, &CanService::onReadable);
-
-    LogPanel::post(QStringLiteral("CAN %1 已打开（ifindex %2）").arg(name).arg(index),
-                   LogPanel::Ok);
-    publish(DeviceReady, publishDetail());
-    return true;
-#else
-    Q_UNUSED(name)
-    LogPanel::post(QStringLiteral("CAN 仅在目标板 Linux 上可用（桌面 Kit 跳过）"), LogPanel::Warn);
-    publish(DeviceOff, tr("桌面环境不支持"));
-    return false;
-#endif
+    publish(DeviceBusy, tr("打开 %1").arg(name));
+    emit requestOpen(name, m_filters);
 }
 
 void CanService::close()
 {
-    stopPeriodic();
-
-    if (m_notifier) {
-        m_notifier->setEnabled(false);
-        m_notifier->deleteLater();
-        m_notifier = nullptr;
-    }
-#ifdef Q_OS_LINUX
-    if (m_fd >= 0) {
-        ::close(m_fd);
-        m_fd = -1;
-    }
-#endif
-    if (!m_iface.isEmpty())
-        publish(DeviceOff, tr("%1 已关闭").arg(m_iface));
-    else
+    if (!m_open) {
         publish(DeviceOff, tr("未打开"));
+        return;
+    }
+    emit requestClose();
 }
 
 bool CanService::isOpen() const
 {
-    return m_fd >= 0;
+    return m_open;
 }
 
-bool CanService::sendFrame(const CanFrame &frame)
+void CanService::sendFrame(const CanFrame &frame)
 {
     if (!frame.isValid()) {
         LogPanel::post(QStringLiteral("CAN 帧非法，发送取消: %1").arg(frame.toCanSendText()),
                        LogPanel::Warn);
-        return false;
+        return;
     }
-    if (!isOpen()) {
+    if (!m_open) {
         LogPanel::post(QStringLiteral("CAN 未打开，发送取消"), LogPanel::Warn);
-        return false;
+        return;
     }
-
-#ifdef Q_OS_LINUX
-    struct can_frame raw;
-    memset(&raw, 0, sizeof(raw));
-
-    raw.can_id = frame.id;
-    if (frame.extended)
-        raw.can_id |= CAN_EFF_FLAG;
-    if (frame.remote)
-        raw.can_id |= CAN_RTR_FLAG;
-    raw.can_dlc = static_cast<__u8>(frame.remote ? 0 : frame.data.size());
-    for (int i = 0; i < frame.data.size() && i < 8; ++i)
-        raw.data[i] = static_cast<__u8>(frame.data.at(i));
-
-    const ssize_t n = ::write(m_fd, &raw, sizeof(raw));
-    if (n != static_cast<ssize_t>(sizeof(raw))) {
-        // 最常见的两种：接口没 UP → ENETDOWN；内核 TX 队列满 → ENOBUFS。
-        // 这两种都不是「代码错了」，要在日志里说清，否则用户只看到「发送失败」。
-        const int err = errno;
-        QString reason;
-        if (err == ENETDOWN)
-            reason = tr("接口 %1 未 UP，内核拒绝发送").arg(m_iface);
-        else if (err == ENOBUFS)
-            reason = tr("发送队列满（总线无应答或仲裁丢失）");
-        else
-            reason = QString::fromLocal8Bit(strerror(err));
-        LogPanel::post(QStringLiteral("CAN TX 失败 %1: %2").arg(frame.toCanSendText(), reason),
-                       LogPanel::Error);
-        publish(DeviceError, reason);
-        return false;
-    }
-
-    ++m_txCount;
-    emit frameSent(frame);
-    if (isOpen())
-        publish(DeviceReady, publishDetail());
-    return true;
-#else
-    Q_UNUSED(frame)
-    return false;
-#endif
+    emit requestSend(frame);
 }
 
-void CanService::onReadable()
+void CanService::setFilters(const QList<CanFilterRule> &filters)
 {
-#ifdef Q_OS_LINUX
-    // 一次可能积压多帧：套接字是阻塞的，用 MSG_DONTWAIT 循环读到 EAGAIN 为止，
-    // 避免「一次只读一帧、通知不再触发」把后面的帧压在内核缓冲里。
-    while (m_fd >= 0) {
-        struct can_frame raw;
-        const ssize_t n = ::recv(m_fd, &raw, sizeof(raw), MSG_DONTWAIT);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                break;
-            const QString reason = QString::fromLocal8Bit(strerror(errno));
-            LogPanel::post(QStringLiteral("CAN RX 失败: %1").arg(reason), LogPanel::Error);
-            publish(DeviceError, reason);
-            break;
-        }
-        if (n < static_cast<ssize_t>(sizeof(raw)))
-            break;                            // 半帧不可能出现，防御性返回
+    m_filters = filters;
+    emit requestSetFilters(filters);
+}
 
-        // 错误帧：id 带 CAN_ERR_FLAG，data[0..7] 是错误类别位。
-        // 不作为普通数据帧上报，否则页面上「123 11 22」和总线错误混在一列里分不清。
-        if (raw.can_id & CAN_ERR_FLAG) {
-            LogPanel::post(QStringLiteral("CAN 总线错误帧: %1").arg(errText(raw)),
-                           LogPanel::Warn);
-            continue;
-        }
-
-        CanFrame frame;
-        frame.extended = (raw.can_id & CAN_EFF_FLAG) != 0;
-        frame.remote   = (raw.can_id & CAN_RTR_FLAG) != 0;
-        frame.id       = raw.can_id & (frame.extended ? CAN_EFF_MASK : CAN_SFF_MASK);
-        if (!frame.remote) {
-            const int dlc = qMin<int>(raw.can_dlc, 8);
-            frame.data = QByteArray(reinterpret_cast<const char *>(raw.data), dlc);
-        }
-
-        ++m_rxCount;
-        emit frameReceived(frame);
-        if (!m_periodic->isActive())
-            publish(DeviceReady, publishDetail());
-    }
-#endif
+QList<CanFilterRule> CanService::filters() const
+{
+    return m_filters;
 }
 
 void CanService::startPeriodic(int intervalMs, const CanFrame &frame)
@@ -914,7 +912,7 @@ void CanService::startPeriodic(int intervalMs, const CanFrame &frame)
         stopPeriodic();
         return;
     }
-    if (!isOpen()) {
+    if (!m_open) {
         LogPanel::post(QStringLiteral("CAN 未打开，周期发送不启动"), LogPanel::Warn);
         return;
     }
@@ -922,35 +920,19 @@ void CanService::startPeriodic(int intervalMs, const CanFrame &frame)
         LogPanel::post(QStringLiteral("CAN 帧非法，周期发送不启动"), LogPanel::Warn);
         return;
     }
-
-    m_periodicFrame = frame;
-    m_periodic->start(intervalMs);
-    emit periodicChanged(true);
-    LogPanel::post(QStringLiteral("CAN 周期发送已启动: %1 / %2ms")
-                   .arg(frame.toCanSendText()).arg(intervalMs), LogPanel::Ok);
+    emit requestStartPeriodic(intervalMs, frame);
 }
 
 void CanService::stopPeriodic()
 {
-    if (!m_periodic->isActive())
+    if (!m_periodic)
         return;
-    m_periodic->stop();
-    emit periodicChanged(false);
-    LogPanel::post(QStringLiteral("CAN 周期发送已停止"), LogPanel::Info);
+    emit requestStopPeriodic();
 }
 
 bool CanService::isPeriodicRunning() const
 {
-    return m_periodic->isActive();
-}
-
-void CanService::onPeriodicTick()
-{
-    if (!sendFrame(m_periodicFrame)) {
-        // 发送失败（多半是接口被外部 ip 命令设成 DOWN 了）就别再每周期刷屏，
-        // 直接停掉，让用户看到状态行的错误再决定下一步。
-        stopPeriodic();
-    }
+    return m_periodic;
 }
 
 int CanService::rxCount() const
@@ -963,12 +945,18 @@ int CanService::txCount() const
     return m_txCount;
 }
 
+QThread *CanService::workerThread() const
+{
+    return m_thread;
+}
+
 void CanService::resetCounters()
 {
-    m_rxCount = 0;
-    m_txCount = 0;
-    if (isOpen())
-        publish(DeviceReady, publishDetail());
+    // 真正的归零在工作线程里做（requestResetCounters → CanWorker::resetCounters），
+    // 归零后的数字再经 countersChanged 推回来。GUI 侧不直接改 m_rxCount/m_txCount，
+    // 否则会和 onReadable() 里的 ++ 构成数据竞争。
+    emit requestResetCounters();
 }
+
 
 HMI_REGISTER_SERVICE("can", CanService)

@@ -1,6 +1,8 @@
 #include "appsettings.h"
 #include "canpage.h"
+#include "cardbutton.h"
 #include "canservice.h"
+#include "statusbus.h"
 #include "commandinvoker.h"
 #include "gpadcservice.h"
 #include "logpanel.h"
@@ -728,6 +730,58 @@ int runCanSelfTest()
                "不存在的接口返回空快照（不会串到别人的读数）");
     }
 
+    // ---- 12) 「接口就绪」不等于「套接字已打开」----
+    //
+    // 用户实测：点「应用配置」后接口自动启动、看着一切正常，点「发送一帧」
+    // 却提示「CAN 未打开，发送取消」，必须「关闭」再「打开接口」才行。
+    //
+    // 根因是两个层面的概念被同一个状态码顶替：
+    //   · 接口 UP      = `ip link set up` 成功（内核开始处理总线电平）
+    //   · 套接字已打开 = socket(PF_CAN)+bind 成功（程序才能收发）
+    // 页面曾用 `status.state == DeviceReady` 反推「能发送」，而配置完成
+    // 时发出去的正是 DeviceReady —— 于是按钮亮着、按下去被拦。
+    //
+    // 判据：页面「能不能发送」必须与 CanService::isOpen() 一致，
+    // 不能因为收到一个 DeviceReady 就变。这一段直接投状态来验证。
+    {
+        CanPage page;
+        page.initialize();
+
+        CanService *svc = CanService::instance();
+        if (svc->isOpen()) {
+            // 前一段自检可能开过接口（打开不存在的接口会失败，正常不会开成）。
+            // 真开着就跳过这一段，避免误判 —— 但不能静默跳过，要打出来。
+            qInfo("[can] 跳过「就绪≠已打开」检查：当前 isOpen() 为真");
+        } else {
+            // 找发送按钮
+            CardButton *sendBtn = nullptr;
+            const QList<CardButton *> btns = page.findChildren<CardButton *>();
+            for (int i = 0; i < btns.size(); ++i) {
+                if (btns.at(i)->text().contains(QStringLiteral("发送一帧")))
+                    sendBtn = btns.at(i);
+            }
+            expect(sendBtn != nullptr, "发送按钮存在");
+
+            if (sendBtn) {
+                const bool before = sendBtn->isEnabled();
+
+                // 投一个 DeviceReady：模拟「配置完成」时旧代码发的状态。
+                // 这一步**不应**让发送按钮变成可用 —— 套接字根本没开。
+                StatusBus::instance()->publish(
+                    DeviceStatus(QStringLiteral("can"), DeviceReady,
+                                 QStringLiteral("selftest 模拟：接口已就绪")));
+                QCoreApplication::processEvents();
+
+                const bool after = sendBtn->isEnabled();
+                qInfo("[can] 发送按钮：投 DeviceReady 前=%d 后=%d，isOpen()=%d",
+                      int(before), int(after), int(svc->isOpen()));
+                expect(after == svc->isOpen(),
+                       "发送按钮的可用性跟着 isOpen() 走，不跟状态码走");
+                expect(!after, "服务未打开时，一个 DeviceReady 不会点亮发送按钮");
+            }
+        }
+    }
+
     qInfo("[can] 自检结束，失败 %d 项", failures);
     return failures == 0 ? 0 : 7;
 }
@@ -763,7 +817,7 @@ int main(int argc, char *argv[])
     // 字号统一改用像素（见 UiMetrics），不再受 DPI 影响。
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("HMI-T113S4"));
-    app.setApplicationVersion(QStringLiteral("1.8.8"));
+    app.setApplicationVersion(QStringLiteral("1.8.10"));
     app.setOrganizationName(QStringLiteral("DNMUAD"));
 
     qInstallMessageHandler(hmiMessageHandler);

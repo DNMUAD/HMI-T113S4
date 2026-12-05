@@ -37,6 +37,7 @@ private:
     void refreshButtons();
     void appendRx(const CanFrame &frame);
     bool buildFrame(CanFrame *frame, bool quiet = false);
+    void applyFilter();
 
     QComboBox      *m_iface;
     QComboBox      *m_bitrate;
@@ -46,12 +47,18 @@ private:
     QSpinBox       *m_period;
     QLineEdit      *m_id;
     QLineEdit      *m_data;
+    QLineEdit      *m_filter;
     QPlainTextEdit *m_rxView;
 
     CardButton     *m_openButton;
     CardButton     *m_closeButton;
     CardButton     *m_sendButton;
     CardButton     *m_periodicButton;
+
+    // 过滤器上一次解析失败的原因。非空时状态行优先显示它 ——
+    // 否则「标准帧 ID 上限 7FF」这条错误会在下一次 RX 计数刷新时被冲掉，
+    // 用户只看到过滤器没生效，却看不到为什么（实测踩到：填 888 没反应）。
+    QString         m_filterError;
 
     bool            m_open;
     bool            m_periodic;
