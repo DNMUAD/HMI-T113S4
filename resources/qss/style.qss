@@ -232,6 +232,12 @@ QComboBox::down-arrow {
     height: 12px;
 }
 QComboBox::down-arrow:disabled { image: none; }
+
+/* 帧格式下拉框（RS485 页的数据位 / 校验位 / 停止位）：一行里要排下五个框，
+   右内边距从 32px 收到 24px、下拉区从 30px 收到 24px，每项省 8px、三个共 24px。
+   再多就压到文字了 —— 这三个框的文案是固定的（最长 4 个汉字），不值得再省。 */
+QComboBox#frameCombo { padding-right: 24px; padding-left: 6px; }
+QComboBox#frameCombo::drop-down { width: 22px; }
 QComboBox QAbstractItemView {
     min-height: 34px;
     font-size: 16px;

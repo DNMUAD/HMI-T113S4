@@ -37,7 +37,7 @@ HMI-T113S4/
 │                           rs485page canpage gpadcpage ethpage adbpage
 │                           upgradepage websharepage  (12 个页面)
 ├── services/               processrunner(外观) + wifiservice btservice ethservice adbservice
-│                           i2cservice rs485service canservice gpadcservice mediaservice
+│                           i2cservice rs485service canservice(+canworker/canframe) gpadcservice mediaservice
 │                           fileservice(路径沙箱) webshareservice(网页管理编排)
 ├── widgets/                uimetrics.h(尺寸唯一来源) LogPanel CardButton StatusDot QrCodeWidget
 │                           navicons(左导航线性图标) navitemdelegate(导航项绘制)
@@ -52,7 +52,9 @@ HMI-T113S4/
 ├── docs/UPGRADE.md          U 盘升级：包格式 / 挂载点识别 / 上板排查
 ├── etc/hmi.ini             板端配置样例
 └── tools/                  verify.py（结构自检）、gen-i18n.sh
-    └── upgrade-tests/      U 盘升级的离线用例（挂载点识别 + 热插拔状态机）
+    ├── upgrade-tests/      U 盘升级的离线用例（挂载点识别 + 热插拔状态机）
+    ├── can-tests/          CAN 的 vcan 端到端用例（收发 + 过滤器，user namespace 无需 root）
+    └── keyboard-tests/     软键盘的离线用例（大小写切换 + 收起后再点输入框 + 密码显示态）
 ```
 
 > **导航项数不再靠约定维持**：每个页面在文件末尾用
@@ -195,9 +197,9 @@ launcher 取第一个存在的可执行文件。本板 rootfs 里只有 `/QtAppl
 | 里程碑 | 已就位 | 待接入 |
 |---|---|---|
 | M2 WiFi / ETH / ADB | WiFi 链路（驱动 + wlan0 + `wifi_daemon`）由 `/etc/init.d/S41wifi` 开机拉起，应用做 `wifi -o sta/-c/-d`、扫描用 `wpa_cli -p <socket 目录> -i wlan0`（回退 `iw`）；ETH/ADB 走 `ifconfig`/`udhcpc`/`ping`、`S50adb_start`；状态栏由 `StatusBus` 广播，`ServiceRegistry` 按各自间隔轮询（WiFi/ETH/ADB 5s） | 板端实测 |
-| M3 I2C / RS485 / GPADC | `I2cService` 只读扫描实现、`Rs485Service` QSerialPort 收发（两路 ttyS2 / ttyS4，方向由硬件自动收发电路控制，详见 `docs/RS485.md`）、`GpadcService` 找 eventN + QSocketNotifier + K1/K2/K3 键码映射 + 可配置动作绑定（详见 `docs/GPADC.md`） | 指定地址读寄存器、全地址扫描移入工作线程、跳线帽实测、按键动作接业务 |
+| M3 I2C / RS485 / GPADC | `I2cService` 只读扫描实现、`Rs485Service` QSerialPort 收发（两路 ttyS2 / ttyS4，波特率与数据位/校验位/停止位可选、默认 8N1，方向由硬件自动收发电路控制，详见 `docs/RS485.md`）、`GpadcService` 找 eventN + QSocketNotifier + K1/K2/K3 键码映射 + 可配置动作绑定（详见 `docs/GPADC.md`） | 指定地址读寄存器、全地址扫描移入工作线程、跳线帽实测、按键动作接业务 |
 | M4 多媒体 | `MediaService` 播放/音量/错误日志、MediaPage 控件与「软解」标注 | 追加 `QT += multimediawidgets` 后把 `QVideoWidget` 绑到 `MediaService::player()` |
-| M5 CAN | `CanService` 用 PF_CAN 原始套接字收发（不依赖 Qt SerialBus，理由见 `docs/CAN.md` 第二节），链路配置走 `ip` 组合命令；`CanPage` 选接口/位速率/回环/帧 ID 与数据/单帧与周期发送/接收区；`--can-selftest` 离线回归帧解析与 ip 输出解析 | 板端两路互测（需 J14 跳线换向 CAN）；内核开关已由 SDK 管理员补进 `config-5.4`，`out/` 待重编 |
+| M5 CAN | `CanWorker` 在工作线程里持 socket fd 收发（不依赖 Qt SerialBus，理由见 `docs/CAN.md` 第二节），`CanService` 做 GUI 门面，链路配置走 `ip` 组合命令；`CanPage` 选接口/位速率/回环/**过滤器**/帧 ID 与数据/单帧与周期发送/接收区；默认用 CAN1（CAN0 引脚让给触摸）；`--can-selftest` 75 项离线断言（帧解析 + ip 输出解析 + 过滤器编码 + 线程模型）；`tools/can-tests/run-tests.sh` 用 vcan 做真实收发回归 | 板端已完成基本收发验证；内核开关已补进 `config-5.4`，`out/` 待重编 |
 | M6 打磨 | 首页内存/负载/温度、页面 `onEnter/onLeave` 钩子、配置化字体与日志行数；网页管理已可用 | watchdog、页面按需加载、启动 <3s、网页端预览播放 |
 
 ---

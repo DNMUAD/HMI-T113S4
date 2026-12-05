@@ -99,6 +99,7 @@ SoftKeyboard::SoftKeyboard(QWidget *parent)
     , m_pages(nullptr)
     , m_filterInstalled(false)
     , m_pwField(false)
+    , m_pwSampled(nullptr)
 {
     setObjectName(QStringLiteral("softKeyboard"));
     setFixedHeight(UiMetrics::SoftKeyboardHeight);
@@ -156,20 +157,24 @@ QWidget *SoftKeyboard::buildLettersPage(bool upper)
         col->addLayout(row);
     }
 
-    // 第三行：Shift + 8 个字母 + 退格，正好 10 列
+    // 第三行：Shift + 7 个字母 + 退格，共 9 格
     QHBoxLayout *row3 = new QHBoxLayout;
     row3->setContentsMargins(0, 0, 0, 0);
     row3->setSpacing(UiMetrics::SoftKeySpacing);
 
     QPushButton *shift = makeKey(page, upper ? tr("小写") : tr("大写"),
                                  "softKeyAccent");
-    shift->setToolTip(upper ? tr("切到小写") : tr("切到大写（单次）"));
+    shift->setToolTip(upper ? tr("切回小写") : tr("切到大写"));
     connect(shift, &QPushButton::clicked, this, [this, upper]() {
         m_pages->setCurrentIndex(upper ? PageLower : PageUpper);
     });
     row3->addWidget(shift, 1);
 
-    const QString middle = QStringLiteral("zxcvbnm");
+    // 第三排字母必须跟着 upper 走。
+    // 这里曾经写死成小写 "zxcvbnm"，于是切到大写时前两排变大写、
+    // 第三排仍是小写 —— 键帽和插入的字符都不对。
+    const QString middle = upper ? QStringLiteral("ZXCVBNM")
+                                 : QStringLiteral("zxcvbnm");
     for (int i = 0; i < middle.size(); ++i) {
         QPushButton *key = makeKey(page, middle.at(i), "softKey");
         const QString text = middle.at(i);
@@ -181,6 +186,10 @@ QWidget *SoftKeyboard::buildLettersPage(bool upper)
     back->setToolTip(tr("退格"));
     connect(back, &QPushButton::clicked, this, &SoftKeyboard::doBackspace);
     row3->addWidget(back, 1);
+    // 第三排只有 9 个控件，前两排都是 10 份等分。这里补一份空档，
+    // 与第二排（9 键 + 1 空档）结构一致，单键宽度才对得上；
+    // 不补的话第三排每键宽出约 5%（实测 84~85px vs 80px）。
+    row3->addStretch(1);
     col->addLayout(row3);
 
     col->addLayout(buildBottomRow(page));
@@ -290,10 +299,12 @@ void SoftKeyboard::attachTo(QWidget *target)
     const bool targetChanged = (m_target.data() != target);
     m_target = target;
 
-    // 密码框身份只在切换目标时采样一次（见 m_pwField 的注释）
+    // 密码框身份在每个控件上只采样一次（见 m_pwField / m_pwSampled 的注释）
     QLineEdit *edit = qobject_cast<QLineEdit *>(target);
-    if (targetChanged)
+    if (m_pwSampled.data() != target) {
         m_pwField = edit && edit->echoMode() != QLineEdit::Normal;
+        m_pwSampled = target;
+    }
 
     // 密码框默认给数字页：板端输密码九成是纯数字，少一次切页
     if (targetChanged) {
@@ -505,15 +516,23 @@ bool SoftKeyboard::eventFilter(QObject *watched, QEvent *event)
         break;
     }
     case QEvent::MouseButtonPress: {
-        if (!isVisible())
-            break;
         QWidget *w = qobject_cast<QWidget *>(watched);
         if (!w)
             break;
         if (isInsideKeyboard(w, this))
             break;                       // 点的是键盘自己的键：保持
-        if (editableAncestor(w))
-            break;                       // 点另一个可编辑输入框：attachTo 会接管
+        if (QWidget *input = editableAncestor(w)) {
+            // 点中可编辑输入框就弹出（attachTo 自己会判断是否需要 show）。
+            //
+            // 这里**不能**像以前那样先 `if (!isVisible()) break;`：
+            // 用「确定」收起键盘时输入框仍然有焦点，焦点不会变化、不再发
+            // FocusIn，而按下鼠标这条分支又被最早的 isVisible 判断挡掉，
+            // 于是「收起来以后再点同一个输入框，键盘再也不出现」。
+            // 输入框只要还持有焦点，重复点击是它唯一能被重新唤起的时机，
+            // 所以这条分支必须无条件可见。
+            attachTo(input);
+            break;
+        }
         dismiss();                       // 点到页面空白/按钮/只读文本：收起
         break;
     }

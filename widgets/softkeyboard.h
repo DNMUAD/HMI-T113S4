@@ -83,6 +83,10 @@ private:
     // 用户点过「显示」后 echoMode 变成 Normal，反推会以为它不是密码框，
     // 于是那个开关键自己消失，再也没法切回密码态。
     bool                m_pwField;
+    // m_pwField 是对哪个控件采样的。收起键盘会清 m_target，
+    // 但同一输入框再被点开时不能重新采样，否则「显示」过的密码框
+    // 会被当成普通输入框，开关键消失、明文也回不到密文。
+    QPointer<QWidget>   m_pwSampled;
 };
 
 #endif // HMI_WIDGETS_SOFTKEYBOARD_H

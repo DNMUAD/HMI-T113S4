@@ -414,6 +414,11 @@ void WifiPage::onEnter()
         svc->enterMode();
     else
         svc->refresh();
+
+    // 自动重连：进入页面使能一次。服务内部幂等（成功后不再下发），
+    // 链路还没起来时这里会被跳过，由 finishAction(ActEnterSta) 补上。
+    svc->enableAutoReconnect();
+
     onLinkChanged();
 }
 

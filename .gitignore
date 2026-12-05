@@ -66,8 +66,9 @@ compile_commands.json
 # UI 回归截图（--shot / tools/ui_probe.py 生成，随时可重跑）
 /docs/shots/
 
-# tools/upgrade-tests 的构建目录（run-tests.sh 生成）
+# tools/*-tests 的构建目录（各自的 run-tests.sh 生成）
 /tools/upgrade-tests/.build/
+/tools/keyboard-tests/.build/
 
 # Python 缓存（跑 tools/*.py 时生成）
 __pycache__/

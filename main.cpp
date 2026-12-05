@@ -1,4 +1,5 @@
 #include "appsettings.h"
+#include "canpage.h"
 #include "canservice.h"
 #include "commandinvoker.h"
 #include "gpadcservice.h"
@@ -12,7 +13,11 @@
 #include "webshareservice.h"
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QLineEdit>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFont>
@@ -21,6 +26,7 @@
 #include <QLocale>
 #include <QPalette>
 #include <QTranslator>
+#include <QThread>
 #include <QTimer>
 
 #include <cstdio>
@@ -391,6 +397,337 @@ int runCanSelfTest()
     expect(rates.contains(QStringLiteral("500000")),
            "位速率候选含文章验证过的 500000");
 
+    // ---- 6) 过滤器规则解析 ----
+    // 过滤器是 CAN 的重点概念，判据是 (收到ID & mask) == (规则ID & mask)。
+    // 这里把三种写法与边界都钉住：写错了不会报错，只会「收不到帧」，
+    // 现场极难定位，所以必须离线回归。
+    CanFilterRule rule;
+    expect(CanFilterRule::parse(QString(), false, &rule, &error) && rule.isMatchAll(),
+           "空过滤器 = 全收（mask 0）");
+    expect(rule.text() == QStringLiteral("全收"), "全收的显示文案");
+
+    expect(CanFilterRule::parse(QStringLiteral("123"), false, &rule, &error)
+               && rule.id == 0x123 && rule.mask == 0x7FF,
+           "只写 ID → 自动取满 mask（精确匹配这一帧）");
+    expect(rule.text() == QStringLiteral("123/7FF"), "精确规则的显示 123/7FF");
+
+    // 通配写法：'1xx' 等价 id=0x100 mask=0x700（低 8 位不在乎）
+    expect(CanFilterRule::parse(QStringLiteral("1xx"), false, &rule, &error)
+               && rule.id == 0x100 && rule.mask == 0x700,
+           "'1xx' 通配 → 0x100/0x700");
+    expect(CanFilterRule::parse(QStringLiteral("1XX"), false, &rule, &error)
+               && rule.mask == 0x700,
+           "通配 x 大小写都认");
+
+    // 显式 mask
+    expect(CanFilterRule::parse(QStringLiteral("123/700"), false, &rule, &error)
+               && rule.id == (0x123 & 0x700) && rule.mask == 0x700,
+           "显式 mask 以它为准，且 ID 与 mask 对齐（去掉被掩掉的位）");
+
+    // 位宽边界
+    expect(!CanFilterRule::parse(QStringLiteral("800"), false, &rule, &error),
+           "标准帧过滤器 ID 超 7FF 被拒绝");
+    expect(error.contains(QStringLiteral("扩展帧")), "超限时提示改用扩展帧");
+    expect(CanFilterRule::parse(QStringLiteral("800"), true, &rule, &error)
+               && rule.id == 0x800 && rule.mask == 0x1FFFFFFF,
+           "扩展帧同 ID 成立，mask 自动取 29 位满宽");
+    expect(!CanFilterRule::parse(QStringLiteral("20000000"), true, &rule, &error),
+           "扩展帧过滤器 ID 超 1FFFFFFF 被拒绝");
+    expect(!CanFilterRule::parse(QStringLiteral("1GG"), false, &rule, &error),
+           "过滤器含非法十六进制字符被拒绝");
+
+    // 命中判定的一致性：用规则自身的 mask 反算，确认「通配位真的不影响命中」
+    CanFilterRule wide;
+    CanFilterRule::parse(QStringLiteral("1xx"), false, &wide, &error);
+    const quint32 hitId = 0x1AB;
+    const quint32 missId = 0x2AB;
+    expect((hitId & wide.mask) == (wide.id & wide.mask), "0x1AB 命中 1xx 规则");
+    expect((missId & wide.mask) != (wide.id & wide.mask), "0x2AB 不命中 1xx 规则");
+
+    // ---- 6.5) 过滤器编码：全收必须是一条 {0,0}，不是「什么都不传」----
+    //
+    // 这一条是上了板才暴露的真实 bug，值得单独钉住：
+    // 上一版 applyFilters() 用 setsockopt(CAN_RAW_FILTER, nullptr, 0) 表示「全收」，
+    // 而内核 net/can/raw.c 的 CAN_RAW_FILTER 分支里，optlen=0 得到 count=0，
+    // 结果是「不注册任何新规则，却把原有规则全注销」——
+    // 于是 socket 上一条件都不剩，raw_rcv() 再也不被调用，一帧都收不到。
+    // 而 setsockopt 返回 0、内核不打任何日志，表现就是「打开了接口但接收区永远空的」。
+    //
+    // 正确写法：下发一条 mask=0 的规则，can_rcv_list_find() 会把它放进
+    // RX_ALL 队列（`if (!(*mask)) return &dev_rcv_lists->rx[RX_ALL];`），
+    // 接收时不做任何 ID 判断。
+    {
+        // 空规则列表 → 一条 {0,0}
+        const QList<CanFilterWire> all = CanFilterRule::encode(QList<CanFilterRule>());
+        expect(all.size() == 1, "空过滤器编码为 1 条规则（不是 0 条）");
+        expect(all.size() == 1 && all.first().canId == 0 && all.first().canMask == 0,
+               "全收编码为 {id=0, mask=0}（RX_ALL）");
+
+        // 显式一条「全收」也走同一路径
+        CanFilterRule matchAll(0, 0, false);
+        expect(matchAll.toWire().canMask == 0, "isMatchAll 的规则 toWire 后 mask=0");
+
+        // 精确规则：帧格式位必须进 mask
+        CanFilterRule exact;
+        CanFilterRule::parse(QStringLiteral("123"), false, &exact, &error);
+        const CanFilterWire w = exact.toWire();
+        expect(w.canMask == (0x7FFu | 0x80000000u),
+               "标准帧精确规则的 mask 含 CAN_EFF_FLAG（否则无法区分帧格式）");
+        expect((w.canId & 0x80000000u) == 0, "标准帧规则的 can_id 不置 CAN_EFF_FLAG");
+
+        // 扩展帧：id 与 mask 都要带 CAN_EFF_FLAG
+        CanFilterRule extRule;
+        CanFilterRule::parse(QStringLiteral("18FEF100"), true, &extRule, &error);
+        const CanFilterWire ew = extRule.toWire();
+        expect((ew.canId & 0x80000000u) != 0, "扩展帧规则的 can_id 置 CAN_EFF_FLAG");
+        expect((ew.canMask & 0x80000000u) != 0, "扩展帧规则的 can_mask 置 CAN_EFF_FLAG");
+
+        // 一条全收混在精确规则里 → 整组退化为全收
+        QList<CanFilterRule> mixed;
+        mixed << exact << CanFilterRule(0, 0, false);
+        const QList<CanFilterWire> mixes = CanFilterRule::encode(mixed);
+        expect(mixes.size() == 1 && mixes.first().canMask == 0,
+               "含全收规则的组合退化为单条全收");
+
+        // 「填 888 没反应」这个真实误用场景：888 超出标准帧 7FF，解析失败。
+        // 解析失败意味着过滤器没下发、保持全收 —— 用户会误以为「过滤器不生效」。
+        // 所以这条必须在自检里钉住：解析**必须失败**且**给出可读原因**，
+        // 不能静默当成合法 ID。
+        {
+            CanFilterRule bad;
+            QString badErr;
+            const bool ok = CanFilterRule::parse(QStringLiteral("888"), false,
+                                                 &bad, &badErr);
+            expect(!ok, "标准帧过滤器填 888 被拒绝（888 > 7FF）");
+            expect(badErr.contains(QStringLiteral("7FF")),
+                   "拒绝时提示里带出上限 7FF");
+            expect(badErr.contains(QStringLiteral("扩展帧")),
+                   "拒绝时提示可以改用扩展帧");
+            // 同一串在扩展帧下合法
+            CanFilterRule okExt;
+            QString extErr;
+            expect(CanFilterRule::parse(QStringLiteral("888"), true, &okExt, &extErr),
+                   "同样的 888 在扩展帧下合法");
+        }
+
+        // 「1xx 是否包含 123」—— 用户实测时最容易误判的一条。
+        // 1xx 的 mask=0x700，只比高 3 位，所以 0x123 确实命中。
+        {
+            CanFilterRule r100;
+            CanFilterRule::parse(QStringLiteral("1xx"), false, &r100, &error);
+            const quint32 m = r100.mask;
+            expect((0x123u & m) == (r100.id & m), "1xx 包含 0x123（高 3 位相同）");
+            expect((0x1ABu & m) == (r100.id & m), "1xx 包含 0x1AB");
+            expect((0x5ABu & m) != (r100.id & m), "1xx 不包含 0x5AB");
+        }
+
+        // 两条精确规则 → 原样两条
+        CanFilterRule r2;
+        CanFilterRule::parse(QStringLiteral("456"), false, &r2, &error);
+        QList<CanFilterRule> two;
+        two << exact << r2;
+        expect(CanFilterRule::encode(two).size() == 2, "两条精确规则编码为 2 条");
+    }
+
+    // ---- 7) 线程模型自证 ----
+    // 线程化最怕两件事，而且都不会报错：
+    //   a) worker 没真的跑在别的线程上 —— 那「不卡界面」就是假的；
+    //   b) 跨线程类型没 qRegisterMetaType —— Qt 会打印一行警告后**静默丢弃**
+    //      整个 queued 调用，表现为收不到帧且没有任何报错指向原因。
+    // 下面三条把这两件事钉住。
+    {
+        CanService *svc = CanService::instance();
+
+        // a) worker 所在线程必须不是当前（GUI）线程
+        QThread *workerThread = svc->workerThread();
+        expect(workerThread != nullptr, "CAN 工作线程已创建");
+        expect(workerThread != QThread::currentThread(),
+               "工作线程不是 GUI 线程（fd 的读写都在那边）");
+        if (workerThread) {
+            qInfo("[can] 线程：GUI=[%s] worker=[%s] running=%d",
+                  qPrintable(QThread::currentThread()->objectName()),
+                  qPrintable(workerThread->objectName()),
+                  int(workerThread->isRunning()));
+            expect(workerThread->isRunning(), "工作线程已在运行");
+        }
+
+        // b) 打开/发送/设过滤器都必须「立即返回」：只是 emit 一次请求。
+        //    判据用 10ms —— 真做系统调用不会稳定低于这个数量级，
+        //    而纯 emit + 内存分配远小于它。这是对「不卡界面」的可回归断言。
+        QElapsedTimer timer;
+
+        timer.start();
+        svc->open(QStringLiteral("__can_selftest_speed__"));
+        const qint64 openUs = timer.nsecsElapsed() / 1000;
+        qInfo("[can] open() 返回耗时 %lld us", (long long)openUs);
+        expect(openUs < 10000, "open() 从 GUI 线程立即返回（<10ms，不阻塞）");
+
+        CanFrame probe(0x123, false, QByteArray::fromHex("1122"));
+        timer.start();
+        svc->sendFrame(probe);
+        const qint64 sendUs = timer.nsecsElapsed() / 1000;
+        qInfo("[can] sendFrame() 返回耗时 %lld us", (long long)sendUs);
+        expect(sendUs < 10000, "sendFrame() 从 GUI 线程立即返回（<10ms，不阻塞）");
+
+        CanFilterRule fr;
+        CanFilterRule::parse(QStringLiteral("1xx"), false, &fr, &error);
+        QList<CanFilterRule> fl;
+        fl << fr;
+        timer.start();
+        svc->setFilters(fl);
+        const qint64 filterUs = timer.nsecsElapsed() / 1000;
+        qInfo("[can] setFilters() 返回耗时 %lld us", (long long)filterUs);
+        expect(filterUs < 10000, "setFilters() 从 GUI 线程立即返回（<10ms，不阻塞）");
+    }
+
+    // ---- 8) 工作线程真的接住了请求 ----
+    // 打开一个不存在的接口：请求要能走到工作线程、在那里失败、再把结果带回来。
+    // 这条路径打通，说明 requestOpen / opened 两侧的信号接线与类型注册都正确。
+    {
+        CanService *svc = CanService::instance();
+        bool openedSignalSeen = false;
+        bool okFlag = true;
+        QEventLoop loop;
+        const QMetaObject::Connection conn =
+            QObject::connect(svc, &CanService::opened, &loop,
+                             [&](const QString &, bool ok, const QString &) {
+            openedSignalSeen = true;
+            okFlag = ok;
+            loop.quit();
+        });
+        QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+
+        svc->open(QStringLiteral("__can_selftest_missing__"));
+        loop.exec();
+        QObject::disconnect(conn);
+
+        expect(openedSignalSeen, "open() 请求走到工作线程并带回了 opened 信号");
+        expect(!okFlag, "打开不存在的接口返回失败（不是静默成功）");
+        expect(!svc->isOpen(), "失败后 isOpen() 为 false");
+    }
+
+    // ---- 9) 页面上的过滤器提交入口 ----
+    //
+    // 这一段是本轮「填了 5AB 还能收到 123」的根因回归。
+    // 过滤逻辑本身没错（前面章节已验），错在**页面把 applyFilter() 接在了
+    // returnPressed 上**，而板端没有物理键盘，唯一的输入设备是软键盘，
+    // 它的「确定」发的是 editingFinished（widgets/softkeyboard.cpp 的 finish()）。
+    // 于是实机上这条链路从未执行过：规则没下发，socket 一直是全收。
+    //
+    // 判据不用去数信号连接（QObject::receivers 是 protected），直接看结果：
+    // 敲完内容、发一个 editingFinished，CanService 里挂的规则就该变。
+    {
+        CanPage page;
+        page.initialize();      // 建控件 + 接信号
+
+        QLineEdit *edit = page.findChild<QLineEdit *>(QStringLiteral("filterEdit"));
+        expect(edit != nullptr, "过滤器输入框有 objectName（UI 测试靠它定位）");
+        CanService *svc = CanService::instance();
+
+        if (edit) {
+            // 5AB 是合法标准帧（≤7FF），发编辑完成信号后规则应当生效
+            edit->setText(QStringLiteral("5AB"));
+            emit edit->editingFinished();
+
+            const QList<CanFilterRule> applied = svc->filters();
+            const bool gotRule = !applied.isEmpty()
+                    && applied.first().id == 0x5AB
+                    && !applied.first().isMatchAll();
+            qInfo("[can] editingFinished 后规则数=%d, 首条 id=%x",
+                  applied.size(), applied.isEmpty() ? 0u : applied.first().id);
+            expect(gotRule, "editingFinished（软键盘「确定」）能让过滤器真正生效");
+            expect(!edit->styleSheet().contains(QStringLiteral("C62828")),
+                   "合法过滤器不标红");
+
+            // 888 超标准帧上限（7FF）：必须标红且不下发新规则
+            edit->setText(QStringLiteral("888"));
+            emit edit->editingFinished();
+            expect(edit->styleSheet().contains(QStringLiteral("C62828")),
+                   "超限的 888 让输入框标红（可见的失败反馈）");
+            const QList<CanFilterRule> after = svc->filters();
+            expect(!after.isEmpty() && after.first().id == 0x5AB,
+                   "非法输入不下发、原规则 5AB 保持不变");
+
+            // 清空 = 全收，规则表应当被清掉
+            edit->setText(QString());
+            emit edit->editingFinished();
+            expect(svc->filters().isEmpty(), "清空过滤器后规则表为空（等价全收）");
+            expect(!edit->styleSheet().contains(QStringLiteral("C62828")),
+                   "清空后红框消失");
+        }
+    }
+
+    // ---- 10) 控件创建顺序 ----
+    // 本轮还修了一处：m_remote 的 toggled 连接写在了 m_remote 创建之前，
+    // Qt 只打一行 "invalid nullptr parameter" 就跳过，功能静默失效。
+    // 判据是「勾 RTR 后数据框被禁用」这个可观察行为。
+    {
+        CanPage page;
+        page.initialize();
+        QCheckBox *rtr = nullptr;
+        const QList<QCheckBox *> boxes = page.findChildren<QCheckBox *>();
+        for (int i = 0; i < boxes.size(); ++i) {
+            if (boxes.at(i)->text().contains(QStringLiteral("RTR")))
+                rtr = boxes.at(i);
+        }
+        expect(rtr != nullptr, "RTR 勾选框存在");
+        if (rtr) {
+            // 用 objectName 精确定位。不能用「除 filterEdit 外的那个 QLineEdit」：
+            // QSpinBox 内部也带一个 QLineEdit，findChildren 会把它一并算进来，
+            // 取到的就可能不是数据框（本轮自检第一版就是这么误判的）。
+            QLineEdit *dataEdit = page.findChild<QLineEdit *>(QStringLiteral("dataEdit"));
+            expect(dataEdit != nullptr, "数据输入框存在（objectName=dataEdit）");
+            if (dataEdit) {
+                rtr->setChecked(true);
+                expect(!dataEdit->isEnabled(), "勾上 RTR 后数据框被禁用（连接确实生效）");
+                rtr->setChecked(false);
+                expect(dataEdit->isEnabled(), "取消 RTR 后数据框恢复可用");
+            }
+        }
+    }
+
+    // ---- 11) 「选哪一路就只配哪一路」----
+    //
+    // 用户实测：首次进页、选 awlink1、点应用配置，状态行却报
+    // 「awlink0 尚未设置位速率」，看着像配置没生效。
+    //
+    // 根因是 applyConfig() 收到的 name 从没被存下来，状态行用的 m_iface
+    // 只在 open() 里赋值 —— 首次使用还没开套接字，它就退回列表第一个 awlink0。
+    // 这里盯两件事：服务认下的接口等于页面选的那个；状态行结论指向它。
+    {
+        CanPage page;
+        page.initialize();          // 构造期就会同步一次默认接口
+
+        CanService *svc = CanService::instance();
+        QComboBox *iface = page.findChild<QComboBox *>(QStringLiteral("ifaceCombo"));
+        expect(iface != nullptr, "接口下拉框有 objectName（UI 测试靠它定位）");
+
+        if (iface) {
+            // 默认选中 awlink1，服务必须已经认下它 —— 而不是等用户去动下拉框。
+            // 这是一处真实漏点：默认值在 connect 之前就设好了，信号不会发，
+            // 于是「不碰下拉框直接点应用配置」时服务仍是空的（实测漏过）。
+            expect(iface->currentText() == QStringLiteral("awlink1"),
+                   "默认选中 awlink1（CAN1 不影响触摸）");
+            expect(svc->configInterface() == QStringLiteral("awlink1"),
+                   "进页后服务已认下 awlink1（不必等用户动下拉框）");
+
+            // 手动改成 awlink0，服务要跟着换
+            iface->setCurrentText(QStringLiteral("awlink0"));
+            expect(svc->configInterface() == QStringLiteral("awlink0"),
+                   "切到 awlink0 后服务跟着换");
+
+            // 切回 awlink1
+            iface->setCurrentText(QStringLiteral("awlink1"));
+            expect(svc->configInterface() == QStringLiteral("awlink1"),
+                   "切回 awlink1 后服务跟着换回");
+        }
+
+        // 两路各有自己的读数：位速率/回环不能互相覆盖。
+        // 空名字必须拿到 isValid()==false 的空快照，而不是别人那份。
+        expect(!svc->interfaceInfo(QStringLiteral("__no_such_iface__")).isValid(),
+               "不存在的接口返回空快照（不会串到别人的读数）");
+    }
+
     qInfo("[can] 自检结束，失败 %d 项", failures);
     return failures == 0 ? 0 : 7;
 }
@@ -426,7 +763,7 @@ int main(int argc, char *argv[])
     // 字号统一改用像素（见 UiMetrics），不再受 DPI 影响。
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("HMI-T113S4"));
-    app.setApplicationVersion(QStringLiteral("1.8.0"));
+    app.setApplicationVersion(QStringLiteral("1.8.8"));
     app.setOrganizationName(QStringLiteral("DNMUAD"));
 
     qInstallMessageHandler(hmiMessageHandler);

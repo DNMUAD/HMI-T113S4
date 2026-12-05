@@ -64,6 +64,17 @@ public:
     // 重启 WiFi：S41wifi stop → start → enterMode（整条走 CommandSequence 排队）
     void restartLink();
 
+    // 开启 STA 自动重连（`wifi -a enable`）。
+    //
+    // 语义是「使能一个开关」，不是「每次切 STA 都跑一遍」：
+    // daemon 会把它写进 /etc/wifi/wifimg.config 的 wpa_sta_auto_reconnect，
+    // 而 daemon 启动时读这条配置、默认值就是 enable（linux_sta.c:1228）。
+    // 所以进程里成功下发过一次就没必要再跑，靠 m_autoReconnectOn 记住。
+    //
+    // 不能挂在 ActEnterSta 上重复执行：扫描前要补切 STA 时也会走那条路，
+    // 一点扫描就下发一次，日志会刷屏。
+    void enableAutoReconnect();
+
     // STA
     void scan();                   // 触发扫描 + 倒计时，倒计时结束后取结果
     void stopScan();               // 立即终止本轮扫描（离开页面时调用）
@@ -116,7 +127,6 @@ private:
     {
         ActNone = 0,
         ActLinkStart,       // 补跑 S41wifi start
-        ActAutoReconnect,   // wifi -a enable（切 STA 前的准备步骤）
         ActEnterSta,        // wifi -o sta
         ActEnterFSta,       // wifi -f sta（进 AP 前让位）
         ActOpenAp,          // wifi -o ap ...
@@ -140,6 +150,10 @@ private:
     int  m_scanJob;
     int  m_statusJob;
     int  m_actionJob;
+    // wifi -a enable 的独立槽位。
+    // 不复用 m_actionJob：进入页面时 enterMode()/refresh() 也在用那个槽，
+    // 两条命令同时飞会互相覆盖 jobId，回调配不上就再也不回来了。
+    int  m_autoReconnectJob;
     int  m_action;              // Action
     WifiMode m_mode;
     int  m_scanStep;            // 0=wpa_cli scan 1=scan_results 2=iw
@@ -157,6 +171,9 @@ private:
     QString m_connectSsid;
     QString m_connectPassword;
     QString m_appliedLogLevel;     // 已下发过的等级，避免重复执行 wifi -D
+    // wifi -a enable 是否已在本进程内成功下发过。
+    // 只在进入页面时尝试一次，成功后不再重复（见 enableAutoReconnect）。
+    bool    m_autoReconnectOn;
     QStringList m_apClientMacs;    // 最近一次 wifi -l ap 解析出的设备 MAC
     QString     m_apIp;            // 热点自身 IP（wifi -l ap 输出里带的）
 };

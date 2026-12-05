@@ -124,7 +124,7 @@ QSS 没有变量，换主题就按这组值全局替换（`style.qss` 文件头�
   页面状态行，不再单独占一行 `QLabel`。
 - **I2C**：地址 / 寄存器并排一行，加「地址」「寄存器」短标签；
   扫描结果写进状态行。
-- **RS485**：端口 + 波特率一行、发送框 + 发送按钮一行、接收区最小高 72。
+- **RS485**：端口 / 波特率 / 数据位 / 校验位 / 停止位挤一行、发送框 + 发送按钮一行、接收区最小高 72。
 - **多媒体**：视频占位区 70px；文件下拉 + 播放按钮一行；音量条 + 播放状态
   一行；暂停 / 停止 / 刷新列表三个次要操作并排一行（单行 42px）。
 - **U 盘升级**：四个按钮改成单行高度，说明文字移进 tooltip。
@@ -259,3 +259,63 @@ QT_QPA_PLATFORM=offscreen ./HMI-T113S4 --windowed --size 1024x600 \
 | `1024x600-nav-expanded.png` | 桌面尺寸导航展开：图标 + 文案，168px 宽未增加 |
 | `1024x600-nav-collapsed.png` | 桌面尺寸导航收起：56px 纯图标列（`--nav-collapsed`） |
 | `1024x600-upgrade-icon.png` | 「U盘升级」条目：`upgrade` → `usb` 映射生效，U 盘图标正常显示 |
+
+---
+
+## 八、软键盘（`widgets/softkeyboard.*`）
+
+纯 QWidget，作为 `MainWindow` 的子控件贴底停靠；自身不认识页面，
+靠一个 `QApplication` 级事件过滤器决定弹出 / 收起。三张键面
+（小写 / 大写 / 数字符号）预建在 `QStackedWidget` 里，切页只是 `setCurrentIndex`。
+
+### 1. 弹出与收起的两条规则
+
+| 触发 | 行为 | 代码位置 |
+|---|---|---|
+| `FocusIn` 落在可编辑控件 | 弹出 | `eventFilter` 的 `FocusIn` 分支 |
+| 按下鼠标落在可编辑控件 | 弹出 | `eventFilter` 的 `MouseButtonPress` 分支 |
+| 按下鼠标落在别处（空白/按钮/只读文本） | 收起 | 同上 |
+| 点「确定」 | 收起，并 emit `editingFinished` | `finish()` |
+
+**按下鼠标那条必须无条件生效。** 曾经的写法是分支开头先
+`if (!isVisible()) break;`，而用「确定」收起键盘时输入框**仍然持有焦点**
+——焦点没变就不会再发 `FocusIn`，于是重复点同一个输入框永远唤不回键盘。
+这是板端实测出来的 bug，`tools/keyboard-tests` 第 2 组专门守它。
+
+### 2. 大小写是两张独立的键面
+
+`buildLettersPage(bool upper)` 被调用两次，各有自己的 26 个字母键。
+第三排（z…m）**也必须按 `upper` 取串**，不能两页共用一个小写常量，
+否则切大写时前两排变了、第三排还是小写。第 1 组用例同时校验键帽与插入的字符。
+
+第三排是 Shift + 7 字母 + 退格 = 9 格，末尾补一份 `addStretch(1)`，
+结构与第二排（9 键 + 1 空档）一致，两排单键宽度都是 80px。
+第一排是 10 列，单键本来就只有约 75px，不参与这条对齐。
+
+### 3. 密码框的「显示 / 隐藏」
+
+- 开关键只在密码框上可见，其余场合 `hide()`，布局自动回收空间。
+- 「当前目标是密码框」这件事在**每个控件上只采样一次**（`m_pwField` +
+  `m_pwSampled`）。不能用 `echoMode` 反推：用户点过「显示」后 echoMode
+  变成 `Normal`，反推会把它当成普通输入框，开关键自己消失、明文再也回不到密文。
+- 收起键盘会清 `m_target`，但 `m_pwSampled` 保留，所以「点开 → 显示 → 确定 →
+  再点开」这一串操作后，开关键仍在、明文状态也没丢（第 3 组用例）。
+
+### 4. 事件过滤器的边界
+
+- 键盘自己的键一律 `Qt::NoFocus`：点键时输入框不失焦、光标不闪断。
+- 点键盘内部的事件直接放行，不当成「点到别处」。
+- 只读控件（日志框、WiFi 原始输出、RS485 接收区）不算输入目标：
+  `editableAncestor()` 命中只读控件直接返回 `nullptr` 且不再往上找，
+  避免穿过日志框命中外层某个可编辑控件。点它按「点到别处」处理，收起键盘。
+
+### 5. 回归方式
+
+```bash
+bash tools/keyboard-tests/run-tests.sh                                   # PATH 里的 qmake
+QMAKE=/home/ubuntu/Qt/5.15.2/bin/qmake bash tools/keyboard-tests/run-tests.sh
+```
+
+无需板子、无需 X（`QT_QPA_PLATFORM=offscreen`），鼠标事件用 `QTest` 真发，
+走的是 `QApplication::notify` → 事件过滤器同一条路径。三组用例：
+大小写切换（第三排）、收起后再点输入框、密码显示态跨收起。

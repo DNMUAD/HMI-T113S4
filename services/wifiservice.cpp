@@ -185,6 +185,7 @@ WifiService::WifiService(QObject *parent)
     , m_scanJob(-1)
     , m_statusJob(-1)
     , m_actionJob(-1)
+    , m_autoReconnectJob(-1)
     , m_action(ActNone)
     , m_mode(ModeSta)
     , m_scanStep(0)
@@ -322,6 +323,8 @@ void WifiService::enterMode()
     }
     detectInterfaces();
     applyLogLevel();        // 链路就绪后再下发，daemon 不在时执行 wifi -D 必失败
+    // 自动重连不在这里下发：wifi -a enable 内部会触发一次 reconnect，
+    // 必须在 STA 真正起来之后才有效，所以放在 finishAction(ActEnterSta)。
     runAction(m_mode == ModeAp ? ActEnterFSta : ActEnterSta);
 }
 
@@ -365,8 +368,7 @@ void WifiService::restartLink()
                                    .describe(tr("启动链路")),
                                    tr("启动 wifi_daemon")));
 
-    // 第三步按所选模式：STA 先开自动重连再 -o sta；AP 用 -f sta 让位
-    // （AP 由「开启」按钮单独开）
+    // 第三步按所选模式：STA 用 -o sta 开启；AP 用 -f sta 让位（AP 由「开启」按钮单独开）
     if (m_mode == ModeAp) {
         seq->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
                                   .arg(QStringLiteral("-f")).arg(QStringLiteral("sta"))
@@ -374,14 +376,9 @@ void WifiService::restartLink()
                                   tr("关闭 STA 让位给 AP")));
     } else {
         seq->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
-                                  .arg(QStringLiteral("-a")).arg(QStringLiteral("enable"))
-                                  .timeout(5000)
-                                  .describe(tr("开启自动重连")),
-                                  tr("开启自动重连")))
-                ->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
-                                       .arg(QStringLiteral("-o")).arg(QStringLiteral("sta"))
-                                       .timeout(5000),
-                                       tr("开启 STA 模式")));
+                                  .arg(QStringLiteral("-o")).arg(QStringLiteral("sta"))
+                                  .timeout(5000),
+                                  tr("开启 STA 模式")));
     }
 
     // 重启完要重新取一次状态；用 finished 信号而不是在这里直接 refresh
@@ -415,18 +412,9 @@ void WifiService::runAction(Action action)
                                   5000);
         return;
     case ActEnterSta:
-        // 先 wifi -a enable 再 wifi -o sta：先开自动重连，再切 STA 模式。
-        // 拆成两个动作而不是在这里连发两条命令，是为了复用现有的
-        // 「单 job 状态机」—— m_actionJob 只有一个槽，同时飞两条会互相覆盖。
-        // ActAutoReconnect 结束后会自动转到 ActEnterSta。
         publish(DeviceBusy, tr("开启 STA"));
-        runAction(ActAutoReconnect);
-        return;
-    case ActAutoReconnect:
-        // 自动重连是便利功能，失败也不该阻断 STA 起来，
-        // 所以在 finishAction 里只 warn 然后继续切 STA。
         m_actionJob = runner->run(resolveCommand(QStringLiteral("wifi")),
-                                  QStringList() << QStringLiteral("-a") << QStringLiteral("enable"),
+                                  QStringList() << QStringLiteral("-o") << QStringLiteral("sta"),
                                   5000);
         return;
     case ActEnterFSta:
@@ -497,23 +485,16 @@ void WifiService::finishAction(Action action, bool ok, const QString &out)
         m_staInited = true;
         refresh();
         publish(DeviceBusy, tr("STA 模式就绪"));
+        // 使能自动重连：必须等 STA 真正起来之后才下发。
+        // wifi -a enable 内部会走 linux_sta_cmd_reconnect()，STA 没初始化时
+        // 下发只会失败。函数本身幂等，成功后不再重复，所以补切 STA、
+        // 重启 WiFi 等多条路径走到这里都只会真正执行一次。
+        enableAutoReconnect();
         // 之前因为「还没切 STA」被拒绝的扫描，现在补上
         if (m_pendingScanAfterSta) {
             m_pendingScanAfterSta = false;
             scan();
         }
-        return;
-
-    case ActAutoReconnect:
-        // 自动重连只是便利功能：失败只记 warn，然后照样切 STA。
-        // 若在这里 return，一个次要命令的失败会把整个 STA 开关流程卡死，
-        // 用户会看到「点切到STA没反应」。
-        if (ok)
-            LogPanel::post(tr("已开启 WiFi 自动重连"), LogPanel::Info);
-        else
-            LogPanel::post(tr("开启自动重连失败（%1），继续切换 STA")
-                               .arg(out.trimmed()), LogPanel::Warn);
-        runAction(ActEnterSta);
         return;
 
     case ActEnterFSta:
@@ -812,6 +793,26 @@ void WifiService::applyLogLevel()
                                           .describe(tr("设置 WiFi 日志等级")));
 }
 
+void WifiService::enableAutoReconnect()
+{
+    // 只是「使能一个开关」，不是「每次切 STA 都跑」。
+    // daemon 把它存进 /etc/wifi/wifimg.config 的 wpa_sta_auto_reconnect，
+    // 启动时读回来、缺省就是 enable，所以本进程成功下发一次即可。
+    if (m_autoReconnectOn)
+        return;
+    if (m_mode == ModeAp)
+        return;                         // 自动重连只对 STA 有意义
+    if (!linkReady())
+        return;                         // daemon 不在时 wifi -a 只会失败
+    if (m_autoReconnectJob > 0)
+        return;                         // 上一次还在飞，别叠命令
+
+    m_autoReconnectJob = ProcessRunner::instance()->run(
+        resolveCommand(QStringLiteral("wifi")),
+        QStringList() << QStringLiteral("-a") << QStringLiteral("enable"),
+        5000);
+}
+
 void WifiService::refresh()
 {
     if (!hasWirelessNode()) {
@@ -837,11 +838,6 @@ CommandSequence *WifiService::makeConnectSequence(const QString &ssid, const QSt
                                        .timeout(5000)
                                        .describe(tr("确保链路")),
                                    tr("确保链路")))
-            ->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
-                                   .arg(QStringLiteral("-a")).arg(QStringLiteral("enable"))
-                                   .timeout(5000)
-                                   .describe(tr("开启自动重连")),
-                                   tr("开启自动重连")))
             ->add(new ShellCommand(CommandSpec(resolveCommand(QStringLiteral("wifi")))
                                    .arg(QStringLiteral("-o")).arg(QStringLiteral("sta"))
                                    .timeout(5000),
@@ -936,6 +932,19 @@ void WifiService::onFinished(int jobId, int exitCode, int, const QString &out)
         return;
     }
 
+    if (jobId == m_autoReconnectJob) {
+        m_autoReconnectJob = -1;
+        if (exitCode == 0) {
+            m_autoReconnectOn = true;
+            LogPanel::post(tr("已开启 WiFi 自动重连"), LogPanel::Info);
+        } else {
+            // 失败不置位：下次还有机会再试，而且不影响任何主流程
+            LogPanel::post(tr("开启自动重连失败（exit=%1）").arg(exitCode),
+                           LogPanel::Warn);
+        }
+        return;
+    }
+
     if (jobId == m_actionJob) {
         m_actionJob = -1;
         const Action action = static_cast<Action>(m_action);
@@ -983,6 +992,12 @@ void WifiService::onFailed(int jobId, const QString &reason)
     if (jobId == m_statusJob) {
         m_statusJob = -1;
         publish(DeviceOff, reason);
+        return;
+    }
+    if (jobId == m_autoReconnectJob) {
+        m_autoReconnectJob = -1;
+        // 不置 m_autoReconnectOn：失败说明没开成，下次进页面还能重试
+        LogPanel::post(tr("开启自动重连失败（%1）").arg(reason), LogPanel::Warn);
         return;
     }
     if (jobId == m_actionJob) {
